@@ -30,6 +30,9 @@ why, act first, in at most 400 characters, the longest reason the broker takes. 
 sends this session's id itself, and the broker logs the command's first 32 arguments when it
 releases a key. The grant lasts `--ttl`, or else 15 minutes when any key is human tier and
 12 hours otherwise, or until this session ends when every key is tagged `default-grant=session`.
+A grant of a person's login covers the action its card named, not its duration: request one
+named action with a `--ttl` just long enough for that action, and request a new card for any
+other action.
 `D` is a Go duration, such as `30s` or `5m`. `agent-secrets` never falls back to secretsd.
 When `agent-secrets identity --source` exits 1, it says why: either no source has an identity,
 and it names each source and why it has none, or one source is broken, such as a key directory
