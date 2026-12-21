@@ -31,10 +31,15 @@ sends this session's id itself, and the broker logs the command's first 32 argum
 releases a key. The grant lasts `--ttl`, or else 15 minutes when any key is human tier and
 12 hours otherwise, or until this session ends when every key is tagged `default-grant=session`.
 A grant of a person's login covers the action its card named, not its duration: request one
-named action with a `--ttl` just long enough for that action, then end the grant with
-`agent-secrets revoke <grant_id>` (`agent-secrets self` lists this session's grants). Until it
-ends, a run with the same names, `--ttl` and `--target` gets that grant back whatever its
-`--reason`, and no person sees a card, so end it before you request a new card for another action.
+named action with a `--ttl` just long enough for that action, and let the grant end there.
+Revoke a grant (`agent-secrets revoke <grant_id>`) only when your own command created it and
+printed its id. Never revoke a grant id you read from `agent-secrets self`, from
+`agent-secrets status`, or from a request another command made, including one your command says
+it joined or found "made earlier on this sign-in": every session of one person's sign-in on a
+machine signs as one broker identity, so such an id can be another session's live grant, and
+revoking it ends that grant for that session too. Until a grant ends, a run with the same names,
+`--ttl` and `--target` gets it back whatever its `--reason`, and no person sees a card: for
+another action, request it with another `--ttl` or wait for the first grant to end.
 `D` is a Go duration, such as `30s` or `5m`. `agent-secrets` never falls back to secretsd.
 When `agent-secrets identity --source` exits 1, it says why: either no source has an identity,
 and it names each source and why it has none, or one source is broken, such as a key directory
