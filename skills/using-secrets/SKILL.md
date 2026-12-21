@@ -30,16 +30,17 @@ why, act first, in at most 400 characters, the longest reason the broker takes. 
 sends this session's id itself, and the broker logs the command's first 32 arguments when it
 releases a key. The grant lasts `--ttl`, or else 15 minutes when any key is human tier and
 12 hours otherwise, or until this session ends when every key is tagged `default-grant=session`.
-A grant of a person's login covers the action its card named, not its duration: request one
-named action with a `--ttl` just long enough for that action, and let the grant end there.
+A grant of a person's login covers the one action its card named, not its duration. Request
+one named action with a `--ttl` just long enough for it. Let the grant end at its `--ttl`.
 Revoke a grant (`agent-secrets revoke <grant_id>`) only when your own command created it and
-printed its id. Never revoke a grant id you read from `agent-secrets self`, from
-`agent-secrets status`, or from a request another command made, including one your command says
-it joined or found "made earlier on this sign-in": every session of one person's sign-in on a
-machine signs as one broker identity, so such an id can be another session's live grant, and
-revoking it ends that grant for that session too. Until a grant ends, a run with the same names,
-`--ttl` and `--target` gets it back whatever its `--reason`, and no person sees a card: for
-another action, request it with another `--ttl` or wait for the first grant to end.
+printed its id. Never revoke a grant id you read from `agent-secrets self` or
+`agent-secrets status`. Never revoke one from a request another command made, including a
+request your command says it joined or found "made earlier on this sign-in". On a shared
+sign-in, such an id can be another session's live grant, and you would end it for that session.
+Until a grant ends, a run with the same names, `--ttl` and `--target` gets it back whatever its
+`--reason`, and no person sees a card. Another action needs its own approval: ask for it after
+the first grant ends. A run with a different `--ttl` is no way around this: it can join another
+request for the same key that is still pending, and run on that request's grant.
 `D` is a Go duration, such as `30s` or `5m`. `agent-secrets` never falls back to secretsd.
 When `agent-secrets identity --source` exits 1, it says why: either no source has an identity,
 and it names each source and why it has none, or one source is broken, such as a key directory
