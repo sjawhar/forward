@@ -38,16 +38,17 @@ in-process subagent sends its parent's). A request that needs a person gets one 
 per session ID. A run under your session ID with the same names, `--ttl` and `--target` joins
 your pending request or reuses your live grant whatever its `--reason`, and no person sees a
 card. So for a different action on a person's login, wait until the earlier request is no
-longer pending and its grant has ended, then get the new action approved. `agent-secrets self`
-lists this enrollment's pending requests and live grants, other sessions' too, each with its
-session and reason. Cancel or revoke only a request your own command made, or its grant: a
-session ID your subagents or your pod share does not tell their requests apart. With
-`agent-secrets --version` legion-envoy-v44.0.0 or later and a session ID set, the broker refuses
-another session's with `NOT_YOURS`: stop there, and do not retry with `grant revoke`, from
-another shell or session, or as the person. Run neither on an older client, with no session ID,
-or when `self` prints `pending requests: the broker sent no pending list`. If a grant must end
-early then, ask the person to revoke it on Dispatch's Live grants page. Name its keys and its
-expiry from `self`: the page shows those, not the session.
+longer pending and any grant it produced has ended, then get the new action approved.
+`agent-secrets self` lists this enrollment's pending requests and live grants, other sessions'
+too, each with its session and reason. Cancel or revoke only a request your own command made,
+or its grant: a session ID your subagents or your pod share does not tell their requests apart.
+Run either only when `agent-secrets --version` is legion-envoy-v44.0.0 or later, a session ID is
+set, and `self` does not print `pending requests: the broker sent no pending list` (a broker
+without the session check). Then the broker refuses another session's request or grant
+(`NOT_YOURS`): stop on any refusal, and do not retry with `grant revoke`, from another shell or
+session, or as the person. Otherwise, if a grant must end early, ask the person to revoke it on
+Dispatch's Live grants page. Give its grant ID and expiry from `self` and its keys from
+`agent-secrets status <request_id>`: the page shows keys and expiry, not the session.
 `D` is a Go duration, such as `30s` or `5m`. `agent-secrets` never falls back to secretsd.
 When `agent-secrets identity --source` exits 1, it says why: either no source has an identity,
 and it names each source and why it has none, or one source is broken, such as a key directory
