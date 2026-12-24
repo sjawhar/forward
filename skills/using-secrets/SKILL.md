@@ -43,12 +43,13 @@ longer pending and any grant it produced has ended, then get the new action appr
 too, each with its session and reason. Cancel or revoke only a request your own command made,
 or its grant: a session ID your subagents or your pod share does not tell their requests apart.
 Run either only when `agent-secrets --version` is legion-envoy-v44.0.0 or later, a session ID is
-set, and `self` does not print `pending requests: the broker sent no pending list` (a broker
-without the session check). Then the broker refuses another session's request or grant
-(`NOT_YOURS`): stop on any refusal, and do not retry with `grant revoke`, from another shell or
-session, or as the person. Otherwise, if a grant must end early, ask the person to revoke it on
-Dispatch's Live grants page. Give its grant ID and expiry from `self` and its keys from
-`agent-secrets status <request_id>`: the page shows keys and expiry, not the session.
+set, and `self` exits 0 without printing `pending requests: the broker sent no pending list` (a
+broker without the session check). Then the broker refuses another session's request or grant
+(`NOT_YOURS`, or `NOT_FOUND` for one you cannot see): stop on any refusal, and do not retry with
+`grant revoke`, from another shell or session, or as the person. Otherwise, if a grant must end
+early, ask the person to revoke it on Dispatch's Live grants page. Give its grant ID and expiry
+from `self` and its keys from `agent-secrets status <request_id>`: the page shows keys and
+expiry, not the session.
 `D` is a Go duration, such as `30s` or `5m`. `agent-secrets` never falls back to secretsd.
 When `agent-secrets identity --source` exits 1, it says why: either no source has an identity,
 and it names each source and why it has none, or one source is broken, such as a key directory
