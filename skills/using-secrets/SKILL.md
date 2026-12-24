@@ -32,18 +32,24 @@ releases a key. The grant lasts `--ttl`, or else 15 minutes when any key is huma
 12 hours otherwise, or until this session ends when every key is tagged `default-grant=session`.
 A grant of a person's login covers the one action its card named, not its duration. Request
 one named action with a `--ttl` just long enough for it, and let the grant end at its `--ttl`.
-Do not run `agent-secrets revoke` or `agent-secrets grant revoke`: every session of a person's
-sign-in, and every process on the machine's own identity, signs as one broker identity, and no
-output tells your grant from another session's. `agent-secrets self` and `agent-secrets status`
-name other sessions' grants, and `agent-secrets request` can answer with another session's live
-grant as its own. `agent-secrets --help` calls these grants "this session's", which on a shared
-identity means every session of it; this rule holds over this skill's rule to follow `--help`.
-If a grant must end early, ask the person to end it on Dispatch's Live grants page. Name its keys
-and when your command got it: the page shows those, not the session. Until a grant ends, a run
-with the same names, `--ttl` and `--target` can get it back whatever its `--reason`, and no
-person sees a card. Another action needs its own approval: ask for it after the first grant
-ends. A run, whatever its `--ttl`, can also join another request for the same key that is still
-pending, and run on that request's grant.
+The broker files a request under the enrollment's session ID when the enrollment has one, as a
+person's pod does, and else under the ID the client sends (`OMP_SESSION_ID` in omp; an
+in-process subagent sends its parent's). A request that needs a person gets one approval card
+per session ID. A run under your session ID with the same names, `--ttl` and `--target` joins
+your pending request or reuses your live grant whatever its `--reason`, and no person sees a
+card. So for a different action on a person's login, wait until the earlier request is no
+longer pending and any grant it produced has ended, then get the new action approved.
+`agent-secrets self` lists this enrollment's pending requests and live grants, other sessions'
+too, each with its session and reason. Cancel or revoke only a request your own command made,
+or its grant: a session ID your subagents or your pod share does not tell their requests apart.
+Run either only when `agent-secrets --version` is legion-envoy-v44.0.0 or later, a session ID is
+set, and `self` exits 0 without printing `pending requests: the broker sent no pending list` (a
+broker without the session check). Then the broker refuses another session's request or grant
+(`NOT_YOURS`, or `NOT_FOUND` for one you cannot see): stop on any refusal, and do not retry with
+`grant revoke`, from another shell or session, or as the person. Otherwise, if a grant must end
+early, ask the person to revoke it on Dispatch's Live grants page. Give its grant ID and expiry
+from `self` and its keys from `agent-secrets status <request_id>`: the page shows keys and
+expiry, not the session.
 `D` is a Go duration, such as `30s` or `5m`. `agent-secrets` never falls back to secretsd.
 When `agent-secrets identity --source` exits 1, it says why: either no source has an identity,
 and it names each source and why it has none, or one source is broken, such as a key directory
