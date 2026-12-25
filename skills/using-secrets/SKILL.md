@@ -166,10 +166,11 @@ The value is placed in the child process's environment, so it stays out of the t
 long as the command itself does not print it. Prefer this over every other form.
 
 **Checking that a read works** (diagnosing a broken shim, a fallback path, a
-registration) is the same form with a command that reveals only the length:
+registration) is the same form with a command that reveals only the length. Set `key` to the
+name of the key you check:
 
 ```bash
-secrets GH_PUBLIC_REPO_PAT -- sh -c 'echo len=${#GH_PUBLIC_REPO_PAT}'
+secrets "$key" -- bash -c 'value=${!1-}; echo "len=${#value}"' bash "$key"
 ```
 
 A read that works prints `len=N`; read any other output as "When it refuses" below says.
