@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use super::BrokerError;
 use super::reply::valid_field;
 
@@ -36,16 +38,18 @@ pub fn authorize_request(
     Ok(request)
 }
 
-/// Read the current session token, if the environment points at one.
+/// Read the inherited session token. Only an unset path allows tokenless scope.
 pub fn session_token() -> Result<Option<String>, BrokerError> {
     let Some(path) = std::env::var_os("SECRETSD_SESSION_TOKEN_FILE") else {
         return Ok(None);
     };
-    if std::fs::metadata(&path).is_err() {
-        return Ok(None);
+    if path.is_empty() {
+        return Err(BrokerError::EmptySessionTokenPath);
     }
-    let token = proto::read_token_file(&path).map_err(|_| {
-        BrokerError::Protocol("session token file is unreadable or malformed".to_owned())
+    let path = PathBuf::from(path);
+    let token = proto::read_token_file(&path).map_err(|_| match path.try_exists() {
+        Ok(false) => BrokerError::MissingSessionTokenFile { path },
+        _ => BrokerError::Protocol("session token file is unreadable or malformed".to_owned()),
     })?;
     if valid_field(&token) {
         Ok(Some(token))
