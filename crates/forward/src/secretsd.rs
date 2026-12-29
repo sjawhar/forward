@@ -93,6 +93,14 @@ pub enum BrokerError {
     #[error("forward: secretsd protocol error: {0}")]
     Protocol(String),
     #[error(
+        "forward: the session token path is empty. Session secrets are switched off for this process. Run the command from the omp session's own shell."
+    )]
+    EmptySessionTokenPath,
+    #[error(
+        "forward: session token file {path:?} does not exist. Run the command from the current session's own shell."
+    )]
+    MissingSessionTokenFile { path: PathBuf },
+    #[error(
         "forward: secretsd is too old for capability authorization; upgrade secretsd to >= 2.6.0"
     )]
     UnknownOp,

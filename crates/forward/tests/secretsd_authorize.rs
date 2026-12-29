@@ -1,12 +1,15 @@
 use std::ffi::OsString;
 use std::io::{BufRead as _, BufReader, Write as _};
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::thread::{self, JoinHandle};
 
 use forward::secretsd::{self, BrokerError, CAP_BROWSER};
 use parking_lot::Mutex;
 use zeroize::Zeroizing;
+
+#[path = "secretsd_authorize/session_token.rs"]
+mod session_token;
 
 const TOKEN: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const RECEIPT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -16,6 +19,7 @@ const AUTHORIZE_TTY: &str = "AUTHORIZE\tcap=browser\ttty=/dev/pts/1\n";
 const AUTHORIZE_WITHOUT_SCOPE: &str = "AUTHORIZE\tcap=browser\n";
 const AUTHORIZED: &str = "OK\tstatus=authorized receipt=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n";
 static AUTHORIZE_ENV: Mutex<()> = Mutex::new(());
+const STOP: &str = "STOP\n";
 
 struct AuthorizeEnvironment {
     socket: Option<OsString>,
@@ -58,7 +62,7 @@ impl Drop for AuthorizeEnvironment {
 struct FakeBroker {
     dir: tempfile::TempDir,
     path: PathBuf,
-    worker: JoinHandle<()>,
+    worker: JoinHandle<Vec<String>>,
 }
 
 impl FakeBroker {
@@ -67,9 +71,11 @@ impl FakeBroker {
         let path = dir.path().join("secretsd.sock");
         let listener = UnixListener::bind(&path).unwrap();
         let worker = thread::spawn(move || {
+            let mut frames = Vec::new();
             let steps = [
                 ("HELLO\tversion=4\n", HELLO_OK),
                 (expected_authorize, reply),
+                (STOP, ""),
             ];
             for (expected, reply) in steps {
                 let (stream, _) = listener.accept().unwrap();
@@ -77,16 +83,29 @@ impl FakeBroker {
                 BufReader::new(stream.try_clone().unwrap())
                     .read_line(&mut frame)
                     .unwrap();
+                if frame == STOP {
+                    break;
+                }
                 assert!(frame == expected, "unexpected broker frame");
+                frames.push(frame);
                 let mut stream = stream;
                 stream.write_all(reply.as_bytes()).unwrap();
             }
+            frames
         });
         Self { dir, path, worker }
     }
 
     fn finish(self) {
-        self.worker.join().unwrap();
+        assert_eq!(self.observed_frames().len(), 2);
+    }
+
+    fn observed_frames(self) -> Vec<String> {
+        UnixStream::connect(&self.path)
+            .unwrap()
+            .write_all(STOP.as_bytes())
+            .unwrap();
+        self.worker.join().unwrap()
     }
 }
 

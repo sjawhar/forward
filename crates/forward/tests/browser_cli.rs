@@ -1,5 +1,6 @@
 use std::io::{BufRead as _, Write as _};
-use std::process::Command;
+use std::os::unix::net::UnixListener;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 #[path = "browser_cli/endpoint.rs"]
@@ -80,4 +81,48 @@ fn a_deterministic_refusal_never_contacts_the_broker() {
         matches!(broker.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
         "the broker was contacted for a request that was refused deterministically"
     );
+}
+
+#[test]
+fn a_missing_session_token_file_refuses_before_either_socket() {
+    let directory = tempfile::tempdir().unwrap();
+    let runtime = directory.path();
+    std::fs::create_dir(runtime.join("forward")).unwrap();
+    let serve = UnixListener::bind(runtime.join("forward/browser-grant.sock")).unwrap();
+    serve.set_nonblocking(true).unwrap();
+    let broker_socket = runtime.join("broker.sock");
+    let broker = UnixListener::bind(&broker_socket).unwrap();
+    broker.set_nonblocking(true).unwrap();
+    let config = runtime.join("config.toml");
+    std::fs::write(&config, "").unwrap();
+    let token_file = runtime.join("missing.token");
+    // Keep a process named omp above forward to make the tokenless path reachable. A symlink,
+    // not a copy: exec takes the name from the path, and no descriptor can hold it open for
+    // writing, so a parallel fork cannot make the exec fail with ETXTBSY.
+    let omp = runtime.join("omp");
+    std::os::unix::fs::symlink("/bin/sh", &omp).unwrap();
+
+    let output = Command::new(&omp)
+        .args(["-c", "\"$@\"; exit $?", "omp"])
+        .arg(env!("CARGO_BIN_EXE_forward"))
+        .args(["browser", "grant", "--config"])
+        .arg(&config)
+        .env("XDG_RUNTIME_DIR", runtime)
+        .env("SECRETSD_SOCK", &broker_socket)
+        .env("SECRETSD_SESSION_TOKEN_FILE", &token_file)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+
+    for (service, listener) in [("forward serve", serve), ("secretsd", broker)] {
+        assert!(
+            matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
+            "browser grant contacted {service}"
+        );
+    }
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(token_file.to_str().unwrap()), "{stderr}");
+    assert!(stderr.contains("does not exist"), "{stderr}");
+    assert!(stderr.contains("current session's own shell"), "{stderr}");
 }
