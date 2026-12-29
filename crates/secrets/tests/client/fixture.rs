@@ -285,3 +285,21 @@ impl Fixture {
     }
 }
 
+impl Fixture {
+    /// Wait until every marker exists, which a fixture publishes by rename, or
+    /// until `child` exits first, when no marker can still appear. Ten seconds
+    /// bounds only a wedged child. Returns whether every marker appeared.
+    fn wait_for_markers(child: &mut std::process::Child, markers: &[&Path]) -> bool {
+        let started = std::time::Instant::now();
+        let all = || markers.iter().all(|marker| marker.exists());
+        while !all() {
+            let exited = child.try_wait().ok().flatten().is_some();
+            if exited || started.elapsed() >= std::time::Duration::from_secs(10) {
+                return all();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        true
+    }
+}
+

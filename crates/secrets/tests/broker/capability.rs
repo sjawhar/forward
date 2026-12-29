@@ -6,7 +6,7 @@
 
 use super::{
     Harness, HarnessSettings, TOKEN_A, TOKEN_B, install_request_log_capture, request_log, send_to,
-    token,
+    token, wait_for_path,
 };
 
 fn receipt_from(header: &str) -> String {
@@ -37,5 +37,6 @@ fn epoch_from(header: &str) -> Option<u64> {
 include!("capability/audit.rs");
 include!("capability/ceremony.rs");
 include!("capability/redeem.rs");
+include!("capability/omp_frames.rs");
 include!("capability/omp_scope.rs");
 include!("capability/retry.rs");

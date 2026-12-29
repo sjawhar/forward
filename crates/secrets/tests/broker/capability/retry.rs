@@ -31,20 +31,6 @@ fn send_later(harness: &Harness, frame: String) -> thread::JoinHandle<(String, V
     thread::spawn(move || send_to(&socket, &frame))
 }
 
-fn wait_for_path(path: &std::path::Path) {
-    let Some(deadline) = Instant::now().checked_add(Duration::from_secs(10)) else {
-        panic!("marker deadline is out of range");
-    };
-    while !path.exists() {
-        assert!(
-            Instant::now() < deadline,
-            "marker did not appear: {}",
-            path.display()
-        );
-        thread::sleep(Duration::from_millis(10));
-    }
-}
-
 fn attempt_lines() -> Vec<String> {
     String::from_utf8(request_log().lock().unwrap().clone())
         .unwrap()
@@ -62,6 +48,30 @@ fn wait_for_attempts(count: usize) {
         assert!(Instant::now() < deadline, "decrypt attempt log did not arrive");
         thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// Wait until `GRANTS` lists a pending request for `key`, so the daemon holds
+/// it before the test acts. On a timeout the wait marker is created first, so
+/// no fake sops is left waiting for it.
+fn wait_for_pending_request(harness: &Harness, key: &str) {
+    let Some(deadline) = Instant::now().checked_add(Duration::from_secs(5)) else {
+        panic!("pending request deadline is out of range");
+    };
+    let row = format!("request\t{key}\t");
+    let mut listing = String::new();
+    while Instant::now() < deadline {
+        let (_, payload) = harness.send("GRANTS");
+        listing = String::from_utf8(payload).unwrap();
+        if listing
+            .lines()
+            .any(|line| line.starts_with(&row) && line.contains("\tpending, id "))
+        {
+            return;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    std::fs::write(harness.wait_marker(), b"release").unwrap();
+    panic!("no pending request for {key}:\n{listing}");
 }
 
 fn assert_two_attempts(label: &str) {

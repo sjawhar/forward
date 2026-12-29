@@ -21,6 +21,7 @@ a `mod.rs` would change how every existing file resolves.
 | `broker/sources.rs` | source-root configuration, multi-source resolution, and ambiguity coverage |
 | `broker/capability.rs` | wiring for capability authorization tests |
 | `broker/capability/omp_scope.rs` | capability scopes resolved from the caller's nearest omp process |
+| `broker/capability/omp_frames.rs` | sending frames from a fake omp process, or from beyond the ancestry hop cap, for `omp_scope.rs` |
 | `broker/capability/retry.rs` and `broker/capability/retry/{attempts,control,expiry}.rs` | retry attempts, final failures, `DENY`, `LOCK`, and expiry |
 | `broker/listing.rs` | the `GRANTS` answer of a live daemon: harness helpers, displaced and `LOCK`ed grants leave no row, no listing holds a value, and a tokenless request's tty with control bytes is listed escaped |
 | `broker/listing/{kinds,together}.rs` | one row per kind (request, receipt, capability grant, secret grant), all four in both tables, and exactly `no active grants` after `LOCK` |
@@ -50,6 +51,12 @@ Nothing here may need a YubiKey. Point the daemon at a fixture instead:
 Also set `SECRETSD_CONFIG` to a scratch source-root configuration and
 `SECRETSD_SOCKET` to a scratch path.
 All are read from the **daemon's own** environment; a client cannot supply them.
+
+A test reads a fixture's marker (a pid, a stdin path, an attempt count) as soon
+as the file exists, and may then kill the fixture. So a fixture writes the
+marker to a temporary file and renames it into place, after any log line the
+test counts. A shell redirect creates its file before the command writes to it,
+so a marker written by redirect can be read empty.
 
 ## Known flakes
 

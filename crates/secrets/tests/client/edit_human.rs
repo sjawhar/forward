@@ -323,14 +323,7 @@ fn edit_human_stdout_failure_never_stages_the_piped_value() {
     std::io::Write::write_all(&mut stdin, value).unwrap();
     drop(stdin);
 
-    let sops_started = (0..100).any(|_| {
-        if process_marker.exists() {
-            true
-        } else {
-            thread::sleep(Duration::from_millis(10));
-            false
-        }
-    });
+    let sops_started = Fixture::wait_for_markers(&mut child, &[&process_marker]);
     if !sops_started {
         let _ = child.kill();
         let _ = child.wait();
@@ -395,14 +388,7 @@ fn edit_human_drains_sops_output_before_writing_large_stdin() {
         std::io::Write::write_all(&mut stdin, &value)
     });
 
-    let sops_started = (0..100).any(|_| {
-        if process_marker.exists() {
-            true
-        } else {
-            thread::sleep(Duration::from_millis(10));
-            false
-        }
-    });
+    let sops_started = Fixture::wait_for_markers(&mut child, &[&process_marker]);
     if !sops_started {
         let _ = child.kill();
         let _ = child.wait();
@@ -464,14 +450,8 @@ fn edit_human_leaves_the_runtime_dir_empty() {
     std::io::Write::write_all(&mut stdin, b"runtime-value").unwrap();
     drop(stdin);
 
-    let sops_started = (0..100).any(|_| {
-        if process_marker.exists() && stdin_path_marker.exists() {
-            true
-        } else {
-            thread::sleep(Duration::from_millis(10));
-            false
-        }
-    });
+    let sops_started =
+        Fixture::wait_for_markers(&mut child, &[&process_marker, &stdin_path_marker]);
     if !sops_started {
         let _ = child.kill();
         let _ = child.wait();

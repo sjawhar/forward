@@ -91,13 +91,7 @@ fn a_lock_racing_an_in_flight_authorize_leaves_no_redeemable_receipt() {
     });
     // The hang marker appears when fake-sops-hang starts: the decrypt is now
     // actually in flight, so the LOCK below genuinely races the ceremony.
-    // Bounded wait — a broken daemon fails the assertions instead of hanging.
-    for _ in 0..100 {
-        if marker.exists() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    wait_for_path(&marker);
     harness.send("LOCK");
 
     let reply = authorize.join().unwrap();

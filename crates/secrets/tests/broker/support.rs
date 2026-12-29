@@ -8,6 +8,7 @@ use secrets::store::HumanSource;
 use secrets::{Config, TouchPolicy};
 
 include!("harness_settings.rs");
+include!("wait.rs");
 
 struct Harness {
     _dir: tempfile::TempDir,
@@ -143,11 +144,14 @@ impl Harness {
             max_pending_per_scope: 2,
         };
         std::thread::spawn(move || secrets::run(config));
-        for _ in 0..100 {
-            if socket.exists() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
+        let started = std::time::Instant::now();
+        while !listening(&socket) {
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "the daemon did not listen on {}",
+                socket.display()
+            );
+            std::thread::sleep(Duration::from_millis(10));
         }
         Self {
             _dir: dir,

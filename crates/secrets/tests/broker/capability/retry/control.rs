@@ -126,9 +126,7 @@ fn retry_lock_keeps_a_never_attempted_token_request() {
         &harness,
         format!("GET\tkey=SECOND_KEY\ttoken={}", token(TOKEN_B)),
     );
-    for _ in 0..10 {
-        thread::yield_now();
-    }
+    wait_for_pending_request(&harness, "SECOND_KEY");
 
     let (locked, _) = harness.send("LOCK");
     std::fs::write(harness.wait_marker(), b"release").unwrap();

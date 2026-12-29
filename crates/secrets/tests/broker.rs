@@ -219,12 +219,7 @@ fn deny_kills_the_hanging_sops_process_group() {
             &format!("GET\tkey=DEEL_API_KEY\ttoken={}", token(TOKEN_A)),
         ));
     });
-    for _ in 0..100 {
-        if marker.exists() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    wait_for_path(&marker);
     let process_id: i32 = std::fs::read_to_string(&marker)
         .unwrap()
         .trim()
@@ -324,7 +319,7 @@ fn send_from_another_process(socket: &Path, line: &str) -> Option<String> {
         "s=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)\n",
         "s.connect(sys.argv[1])\n",
         "s.sendall(sys.argv[2].encode()+b'\\n')\n",
-        "sys.stdout.write(s.recv(4096).decode())\n",
+        "sys.stdout.write(s.makefile('rb').readline().decode())\n",
     );
     let output = std::process::Command::new("python3")
         .args(["-c", script, socket.to_str().unwrap(), line])
