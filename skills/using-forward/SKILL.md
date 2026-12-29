@@ -77,11 +77,14 @@ forward: the broker's approval queue is full; wait for a pending touch to resolv
 
 Wait until the first grant prints its endpoint or fails.
 
-With no session token, terminal, or omp process above the command, `forward
-browser grant` prints this line and exits before it contacts the broker:
+With no session token, no terminal, and no eligible omp process above the
+command, `forward browser grant` prints this line and exits before it contacts
+the broker. The search for an omp process stops at a process whose name begins
+`omp ` (one of omp's helpers, such as its launch broker), because a helper
+serves more than one session:
 
 ```text
-forward: grant refused before any touch: no omp process runs above this command, and it has no session token and no terminal; run it from an omp session or an interactive terminal
+forward: grant refused before any touch: this command has no session token, no terminal, and no eligible omp process above it (the search stops at a process named 'omp <helper>', such as omp's launch broker, because a helper serves more than one session); run it from an omp session's own shell or an interactive terminal
 ```
 
 This message means the command cannot form an authorization scope. No touch

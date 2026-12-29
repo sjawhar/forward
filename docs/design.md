@@ -57,10 +57,12 @@ secrets keep working unattended with zero interaction, exactly as today.
   user can set its own name with `prctl(PR_SET_NAME)`. A script run directly,
   or a symlink, named `omp` passes the test, as does a copy of a binary named
   `omp`. Each such process gets an omp capability scope for the processes
-  below it. A name that begins `omp ` is one of omp's own helpers, such as
-  the launch broker (`omp daemon brok`) or the LSP multiplexer (`omp lsp
-  mux`); these serve more than one session, so the walk stops at one and
-  finds no omp, and a tokenless `AUTHORIZE` from below it gets `NO_SCOPE`. The omp test is no boundary against a program of the same user:
+  below it. The walk treats a name that begins `omp ` as a helper boundary:
+  omp names its own helpers that way, such as the launch broker
+  (`omp daemon brok`) and the LSP multiplexer (`omp lsp mux`), and each serves
+  more than one session. The walk stops at such a process and finds no
+  eligible omp, so a tokenless `AUTHORIZE` from below it that has no terminal
+  either gets `NO_SCOPE`. The omp test is no boundary against a program of the same user:
   the omp anchor only makes a grant's process tree smaller. Each capability
   authorization, these included, runs a fresh decrypt and needs its own touch.
   The audit record includes `scope_kind` and `scope_omp_pid`.

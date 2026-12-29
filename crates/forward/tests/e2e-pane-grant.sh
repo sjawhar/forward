@@ -7,7 +7,7 @@
 set -euo pipefail
 
 readonly skip_status=77
-readonly no_scope_refusal="forward: grant refused before any touch: this command has no session token, no terminal, and no omp process above it (one of omp's helpers, such as its launch broker, ends the search: it serves more than one session); run it from an omp session's own shell or an interactive terminal"
+readonly no_scope_refusal="forward: grant refused before any touch: this command has no session token, no terminal, and no eligible omp process above it (the search stops at a process named 'omp <helper>', such as omp's launch broker, because a helper serves more than one session); run it from an omp session's own shell or an interactive terminal"
 
 scratch=''
 failed=false
@@ -74,8 +74,10 @@ nearest_omp_ancestor() {
     [[ "$pid" =~ ^[0-9]+$ ]] && ((pid > 1)) || return 1
     # A process is omp when the name in its stat, the text between the first
     # ( and the last ), is exactly omp: the rule of forward's own walk and of
-    # the broker's. The name and the parent pid come from one read of the
-    # stat; without a readable stat there is neither to carry on to.
+    # the broker's. A name that begins "omp " is one of omp's helpers, such as
+    # its launch broker; it serves more than one session, so both walks stop
+    # there and find no omp. The name and the parent pid come from one read of
+    # the stat; without a readable stat there is neither to carry on to.
     record="$(cat "/proc/$pid/stat" 2>/dev/null)" || return 1
     [[ "$record" == *'('*')'* ]] || return 1
     name="${record#*\(}"
@@ -84,6 +86,7 @@ nearest_omp_ancestor() {
       printf '%s\n' "$pid"
       return 0
     fi
+    [[ "$name" != 'omp '* ]] || return 1
     read -r -a fields <<< "${record##*) }"
     next="${fields[1]:-}"
     [[ "$next" =~ ^[0-9]+$ && "$next" != "$pid" ]] || return 1
