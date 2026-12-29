@@ -51,16 +51,23 @@ fn wait_for_attempts(count: usize) {
 }
 
 /// Wait until `GRANTS` lists a pending request for `key`, so the daemon holds
-/// it before the test acts. On a timeout the wait marker is created first, so
-/// no fake sops is left waiting for it.
+/// it before the test acts. Each exchange runs on its own thread, so the wait
+/// ends at its deadline even if the daemon stops answering mid-exchange. On a
+/// timeout the wait marker is created first, so no fake sops is left waiting.
 fn wait_for_pending_request(harness: &Harness, key: &str) {
     let Some(deadline) = Instant::now().checked_add(Duration::from_secs(5)) else {
         panic!("pending request deadline is out of range");
     };
     let row = format!("request\t{key}\t");
     let mut listing = String::new();
-    while Instant::now() < deadline {
-        let (_, payload) = harness.send("GRANTS");
+    loop {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let socket = harness.socket().clone();
+        thread::spawn(move || sender.send(send_to(&socket, "GRANTS")));
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let Ok((_, payload)) = receiver.recv_timeout(remaining) else {
+            break;
+        };
         listing = String::from_utf8(payload).unwrap();
         if listing
             .lines()
@@ -71,7 +78,7 @@ fn wait_for_pending_request(harness: &Harness, key: &str) {
         thread::sleep(Duration::from_millis(10));
     }
     std::fs::write(harness.wait_marker(), b"release").unwrap();
-    panic!("no pending request for {key}:\n{listing}");
+    panic!("no pending request for {key} within 5 s:\n{listing}");
 }
 
 fn assert_two_attempts(label: &str) {

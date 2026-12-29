@@ -19,6 +19,7 @@ mod listing;
 #[path = "broker/sources.rs"]
 mod sources;
 include!("broker/support.rs");
+include!("broker/foreign.rs");
 
 fn send_to(socket: &PathBuf, line: &str) -> (String, Vec<u8>) {
     let mut stream = UnixStream::connect(socket).unwrap();
@@ -310,24 +311,6 @@ fn a_restarted_daemon_is_detectable_and_recovers_by_re_registering() {
     drop(harness);
 }
 
-/// Send one frame from a *separate process*, so the daemon pins a peer identity
-/// that is not this test process. python3 is how `e2e-client-harness.sh` already
-/// writes protocol frames.
-fn send_from_another_process(socket: &Path, line: &str) -> Option<String> {
-    let script = concat!(
-        "import socket,sys\n",
-        "s=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)\n",
-        "s.connect(sys.argv[1])\n",
-        "s.sendall(sys.argv[2].encode()+b'\\n')\n",
-        "sys.stdout.write(s.makefile('rb').readline().decode())\n",
-    );
-    let output = std::process::Command::new("python3")
-        .args(["-c", script, socket.to_str().unwrap(), line])
-        .output()
-        .ok()?;
-    Some(String::from_utf8_lossy(&output.stdout).into_owned())
-}
-
 #[test]
 fn a_foreign_process_cannot_take_over_a_session_that_holds_a_grant() {
     // A same-uid process can read a session's token file -- an accepted residual.
@@ -349,12 +332,11 @@ fn a_foreign_process_cannot_take_over_a_session_that_holds_a_grant() {
 
     // When: a process outside this session's tree re-registers the same session
     // and token, as a caller that had read the token file could.
-    let Some(reply) = send_from_another_process(harness.socket(), &register) else {
-        // python3 absent: nothing to assert rather than a false pass.
-        drop(harness);
-        return;
-    };
-    assert!(!reply.is_empty(), "the foreign REGISTER got no reply");
+    let reply = send_from_another_process(harness.socket(), &register);
+    assert!(
+        reply.starts_with("OK") || reply.starts_with("ERR\t"),
+        "the foreign REGISTER got no protocol reply: {reply:?}"
+    );
 
     // Then: the session's root is untouched, so its owner still reads the value
     // from the same grant -- no new decrypt, so no new touch.

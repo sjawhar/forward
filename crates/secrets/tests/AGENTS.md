@@ -18,6 +18,8 @@ a `mod.rs` would change how every existing file resolves.
 | File | Covers |
 |---|---|
 | `broker.rs` | socket activation, dispatch, audit output, protocol errors |
+| `broker/foreign.rs` | sending one frame from a separate python3 process, so the daemon pins a peer outside this test's tree; a reply without its newline fails the sender |
+| `broker/wait.rs` | waiting for a fixture's marker, and reading `/proc/net/unix` to tell a listening daemon socket from one that is only bound |
 | `broker/sources.rs` | source-root configuration, multi-source resolution, and ambiguity coverage |
 | `broker/capability.rs` | wiring for capability authorization tests |
 | `broker/capability/omp_scope.rs` | capability scopes resolved from the caller's nearest omp process |

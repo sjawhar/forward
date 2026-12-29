@@ -80,8 +80,7 @@ fn foreign_caller_refusal_never_enqueues_or_decrypts() {
     let registration = send_from_another_process(
         harness.socket(),
         &format!("REGISTER\ttoken={token}\tsession=ses_a\tpid=1"),
-    )
-    .expect("python3 is required for the foreign-caller authorization regression");
+    );
     assert!(registration.starts_with("OK"), "{registration}");
 
     // When the helper's parent sends a GET using the registered token.
