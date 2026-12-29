@@ -478,8 +478,8 @@ export class BrokerClient {
     }
   }
 
-  async unregister(sessionID: string): Promise<void> {
-    const response = await this.command(`UNREGISTER\tsession=${sessionID}`);
+  async unregister(sessionID: string, signal?: AbortSignal): Promise<void> {
+    const response = await this.command(`UNREGISTER\tsession=${sessionID}`, CONTROL_TIMEOUT_MS, signal);
     if (response !== "OK") {
       throw new BrokerRejectedError("unregistration", sessionID, response);
     }

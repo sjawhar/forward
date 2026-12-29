@@ -188,18 +188,18 @@ environment**, never from a client request, since clients are untrusted.
 ## Consumers
 
 The Rust client and OpenCode plugin that speak this protocol are owned and
-tested in this repository, and both ship in the release archive. Consumers load
-the plugin from a tag matching the installed binary:
+tested in this repository, and both ship in the release archive. Consumers pin
+the plugin to a release tag:
 
 ```
 secretsd@git+https://github.com/sjawhar/forward.git#v<VERSION>
 ```
 
-The tag must match the installed daemon, because the wire protocol is versioned
-and the two are released together. Pinning a moving ref such as `#main` is wrong
-twice over: it decouples plugin from daemon, and the package manager caches the
-ref so updates never arrive. The dotfiles installer derives the tag from the
-installed release rather than hard-coding one.
+The dotfiles installer derives the tag from the installed binary's release.
+A plugin-only update can use an earlier daemon when both speak the same wire
+protocol and that pairing passes compatibility tests. A moving ref such as
+`#main` can introduce a protocol mismatch, and the package manager caches it
+so later updates do not arrive.
 
 The plugin issues a random token per OpenCode session at
 `<runtime>/secretsd/<sessionID>.token`, ensures the directory is `0700` and the
@@ -213,13 +213,27 @@ creates `<runtime>` itself — a missing `/run/user/<uid>` means there is no
 systemd user session, so writing tokens there would report a success the daemon
 cannot see.
 
-The omp extension (`omp/extensions/secretsd.ts`) anchors ONE token per omp OS
-process, not per session: the first session to start (the root) registers it,
-and every in-process subagent session this extension loads into adopts that
-same anchor instead of minting its own — so grants deliberately span the whole
-session tree, per `docs/design.md`'s "the token-file path is inherited by
-everything the session spawns." The owning (root) session's shutdown
-unregisters and removes the token file for the whole tree.
+The omp extension (`omp/extensions/secretsd.ts`) shares one token across the
+root session and its in-process subagents. Each anchor registers as the first
+111 characters of the session ID, an underscore, and 16 random lowercase hex
+digits. It writes the token to `<runtime>/secretsd/<registration name>.token`.
+Changing the root session ID mints a new anchor.
+
+On owner shutdown, omp aborts in-flight requests and unlinks the token file
+before attempting `UNREGISTER` under a single one-second deadline.
+`/restart` replaces the image in the same PID, leaving the registered
+holder alive. If the broker does not reply within that second and never
+applies `UNREGISTER`, processes in that tree that read the old token
+before unlink can still use it until the daemon restarts, subject to grant
+expiry or revocation.
+
+Version 3.8.14 displaced the old registration when `/restart` registered
+under the same name. A late `UNREGISTER` could therefore remove the
+replacement. Per-anchor names prevent that late removal and end
+same-name displacement. The planned protocol version 5 ties registration
+to a live connection, which closes on exec or process death. A late
+command affects only its old connection. The daemon ends the registration
+without client-side retirement.
 
 The wire protocol is the contract between client and daemon: it carries a
 version in the handshake, and a mismatch must fail loudly rather than degrade.

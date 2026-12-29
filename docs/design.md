@@ -163,35 +163,26 @@ agent (OpenCode session)
      through the stable release-owned entry
      `file://{env:HOME}/.local/share/secretsd/opencode/plugins/secretsd.ts`,
      not a symlink into a dotfiles checkout.
-   - On session create: generates a random 256-bit token, registers
-    `(token, session_id, serve_pid)` with the broker, writes the token to
-    `<runtime>/secretsd/<session>.token` (inside a `0700` directory,
-    with mode `0600`), and injects only
-    `SECRETSD_SESSION_TOKEN_FILE=<path>` into the session's bash environment.
-    The token value never enters the environment, so `env` dumps, transcripts,
-    and child-environment logs never contain the bearer credential itself.
-    `<runtime>` is `$XDG_RUNTIME_DIR`, or `/run/user/<uid>` when it is unset or
-    empty, matching how the CLI resolves the socket; without that fallback a
-    serve process that inherited no `XDG_RUNTIME_DIR` issues no token at all.
-    The plugin verifies the directory it resolved — it must exist, be a
-    directory this uid owns, and exclude other writers, and the token directory
-    must be a real directory, since `chmod` and the token write both follow
-    symlinks. It never creates the runtime root: a missing `/run/user/<uid>`
-    means there is no systemd user session, and creating it would place tokens
-    where the daemon does not look while reporting success.
-   - Token lifecycle: the token is persisted in the plugin's session state
-     and **re-registered on broker or serve restart** before requests are
-     allowed. The plugin detects a restart from the `instance` id in the
-     handshake and re-registers in `shell.env`, which runs before every shell
-     command — so the plain `secrets` CLI recovers too, even though it cannot
-     register itself. An unknown token is a hard identity error — it never
-     falls back to the tokenless path.
-     The token *file* has its own lifetime: `logind` removes `/run/user/<uid>`
-     when the user's last login ends unless lingering is enabled, so a serve
-     process inside a long-lived tmux server outlives it. `shell.env` rewrites a
-     missing token file with the same token, since the daemon still has that one
-     registered and a fresh token would displace it and revoke the session's
-     grants.
+   - The first `shell.env` or tool use in a fresh plugin instance issues a new
+     random 256-bit token for the session ID, including on reopen. The plugin
+     registers `(token, session_id, serve_pid)` with the broker and writes the
+     token to `<runtime>/secretsd/<session>.token` (inside a `0700` directory
+     with mode `0600`). It exports only `SECRETSD_SESSION_TOKEN_FILE=<path>`
+     to the session's bash environment. The token value never enters the
+     environment.
+     `<runtime>` is `$XDG_RUNTIME_DIR`, or `/run/user/<uid>` when it is unset or
+     empty, matching how the CLI resolves the socket. The plugin checks that
+     the runtime directory exists, belongs to this user, and excludes other
+     writers. The token directory must be a real directory because `chmod`
+     and token writes follow symbolic links. The plugin never creates the
+     runtime root.
+   - A live plugin instance keeps the token in its session state. When
+     `shell.env` detects a new daemon instance in the handshake, it
+     re-registers the same token before exporting the file path. When the
+     file is missing, `shell.env` restores it with the same token so an
+     existing registration and its grants survive. For example, `logind`
+     can remove the runtime directory while a long-lived OpenCode process
+     keeps running. An unknown token remains a hard identity error.
    - Registers PTYs it allocates for sessions, letting the broker reject
      tokenless requests from known agent ttys (best effort; see residuals).
    - On session delete: notifies the broker → grants revoked,
@@ -329,13 +320,18 @@ caller whose name in `/proc/<pid>/stat` is exactly `omp`.
   and every in-process subagent this extension loads into inherits the same
   anchor rather than minting its own, per "the token-file path is inherited by
   everything the session spawns" above. journald attribution is therefore
-  tree-granular for omp, not session-granular. The accepted residual: a
-  hypothetical multi-root omp process (ACP mode, or an SDK embedding several
-  top-level sessions in one process) would share that one scope across roots
-  that have no reason to trust each other. Accepted because the deployed use
-  is the single-root CLI/TUI, and any in-process code sharing that process is
-  inside the same trust domain anyway — the same reasoning that makes the
-  sibling-session bullet's "same-UID residual" acceptable.
+  tree-granular for omp, not session-granular. Each anchor registers as
+  `<sessionID>_<16 random lowercase hex digits>` (the session ID cut to fit the
+  128-character limit) and writes its token to `<runtime>/secretsd/<registration
+  name>.token`, so two omp processes that open the same session get separate
+  files and registrations, and an `UNREGISTER` can only remove the registration
+  that anchor made. The accepted residual: a hypothetical multi-root omp
+  process (ACP mode, or an SDK embedding several top-level sessions in one
+  process) would share that one scope across roots that have no reason to trust
+  each other. Accepted because the deployed use is the single-root CLI/TUI, and
+  any in-process code sharing that process is inside the same trust domain
+  anyway — the same reasoning that makes the sibling-session bullet's
+  "same-UID residual" acceptable.
 - **Tokenless requests** (the human at an interactive shell): keyed on
   `(tty, boot-id)` as the grant scope; same touch flow; revoked when the tty
   vanishes. They are rejected outright from PTYs registered as agent-session
@@ -402,10 +398,24 @@ request → pending → decrypting → granted ──(session end | lock | its o
   (wipe all + revoke all), and each grant's own backstop -- 12h by default,
   or up to the `SECRETSD_MAX_REQUESTED_GRANT_SECS` ceiling (24h by default)
   for a grant created by an explicit `--ttl` request.
-- Grants are never persisted. Reopening the same on-disk session re-registers
-  the persisted token but starts with zero grants — the first human-tier
-  request goes through a fresh blink-and-touch. One touch to resume is
-  deliberate: a new process is a new presence proof.
+- Grants live in broker memory. A fresh OpenCode plugin instance issues a new
+  token when it opens a saved session. The omp extension issues a new token
+  and registration when it opens a saved session or changes the owner's ID.
+- Retirement aborts in-flight requests, unlinks the token file, then sends
+  `UNREGISTER` for the anchor's exact name. Owner shutdown uses one
+  one-second deadline for the handshake and command.
+- `/restart` replaces the omp image in the same PID, leaving the registered
+  holder alive. If shutdown gets no reply within one second and the broker
+  never applies `UNREGISTER`, processes in that tree that read the old token
+  before unlink can still use it until the daemon restarts, subject to grant
+  expiry or revocation. Version 3.8.14 displaced the old registration when
+  the new image registered under the same name. That also let a late
+  `UNREGISTER` remove the replacement. Per-anchor names prevent a late
+  command from reaching the replacement and end same-name displacement.
+- Protocol version 5 is planned to bind each registration to a live
+  connection. Exec or process death closes that connection and ends its
+  registration. A late command can affect only the old connection, and
+  retirement needs no client-side command.
 - Plaintext lifetime = union of active grants for that key; zeroized when
   the last grant dies.
 
