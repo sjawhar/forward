@@ -13,8 +13,9 @@
  *   session's identity (human-tier keys included, after approval)
  * - keeps that identity usable through a side-effect-only `tool_call` /
  *   `user_bash` hook, which re-materializes a deleted token file, recovers
- *   from a daemon restart, and re-keys the tree once the owner's session id
- *   has changed, without replacing the bash tool or touching commands
+ *   from a daemon restart, and re-keys the tree at the owner's first tool call
+ *   after its session id changed, without replacing the bash tool or touching
+ *   commands
  * - registers the secrets_request tool, which never sends a human-tier key to
  *   secretsd: it refuses with the Legion credential broker command instead
  *   (see `HumanTierGate`)
@@ -31,20 +32,22 @@
  * nor `ExtensionContext` carries a root/subagent indicator (checked against
  * `@earendil-works/pi-coding-agent`'s published extension types: no such field
  * exists), so identity is anchored on `globalThis` instead of per-instance
- * state: the first instance to observe `session_start` in this OS process
- * mints the token and registers with the broker (the OWNER); every later
- * instance -- always a subagent, since subagents are created only after the
- * root session has already started -- adopts that anchor and never mints a
- * token or registers a scope of its own. Because subagents run in the SAME
- * process as the root (in-process `loadExtensions`, not a spawned child), the
- * daemon's `SO_PEERPIDFD` ancestry pin taken at REGISTER names that one shared
- * process regardless of which instance happened to call `register`. This is
- * what makes a subagent's shells and secrets_request act as the root
- * session -- extending docs/design.md's "the token-file path is inherited by
- * everything the session spawns" from a single session's process tree to the
- * whole in-process session tree.
+ * state: the first instance to observe `session_start` in this JavaScript
+ * thread mints the token and registers with the broker (the OWNER); every
+ * later instance -- always a subagent, since subagents are created only after
+ * the root session has already started -- adopts that anchor and never mints
+ * a token or registers a scope of its own. A subagent omp runs in a worker
+ * thread has a `globalThis` of its own, so it claims an anchor of its own.
+ * Because in-thread subagents run in the SAME process as the root (in-process
+ * `loadExtensions`, not a spawned child), the daemon's `SO_PEERPIDFD` ancestry
+ * pin taken at REGISTER names that one shared process regardless of which
+ * instance happened to call `register`. This is what makes a subagent's shells
+ * and secrets_request act as the root session -- extending docs/design.md's
+ * "the token-file path is inherited by everything the session spawns" from a
+ * single session's process tree to the whole in-process session tree.
  */
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -69,27 +72,24 @@ const extensionDir = dirname(fileURLToPath(import.meta.url));
 // a directory that does not exist; omp's own plugin sub-discovery masked it.
 const SKILLS_DIRECTORY = resolve(extensionDir, "../../skills");
 
-/// The process-wide identity every `secretsdOmpExtension` instance shares: one
+/// The thread-wide identity every `secretsdOmpExtension` instance shares: one
 /// token, one broker registration, one BrokerClient, regardless of how many
 /// in-process sessions (root + subagents) load this extension.
 export type SharedAnchor = {
 	ownerSessionId: string;
-	/// The session the token file is named after: the one that claimed the
-	/// anchor. A re-key writes its fresh token into this same file rather than
-	/// one named after the new session, because omp gives its shells a copy of
-	/// `process.env` taken only right after a session_start, session_switch or
-	/// session_branch handler returns. A path exported from any later hook would
-	/// not reach a shell until the next such event, and a path exported from the
-	/// event itself would outlive a switch that then rolled back. A path that
-	/// never changes is right either way, and servers spawned before the switch
-	/// (MCP, LSP) follow the new token too.
-	tokenFileSessionId: string;
+	/// The extension instance that claimed the anchor, and the only one that may
+	/// re-key it or tear it down. A flag in each instance's closure would let an
+	/// owner that has shut down act on an anchor a surviving subagent reclaimed.
+	owner: symbol;
 	state: SessionState;
 	runtimeDir: string;
 	broker: BrokerClient;
 	brokerInstance: string;
 	registered: boolean;
 	registration: Promise<void> | null;
+	/// The re-key in progress, which every instance's shells and requests wait
+	/// for, so none of them acts with an identity that is about to be retired.
+	rotation: Promise<void> | null;
 	/// Aborts every in-flight `secrets_request` pinned to this anchor. Fired
 	/// by the owner's `session_shutdown` and by a re-key -- both BEFORE the
 	/// broker registration is torn down -- so a request racing teardown fails
@@ -101,6 +101,31 @@ export type SharedAnchor = {
 /// `loadExtensions` call may or may not share this module's instance across
 /// sessions; `globalThis` is correct either way.
 export const SHARED_ANCHOR_KEY = Symbol.for("secretsd.omp.session");
+const TOKEN_FILE_NAME_KEY = Symbol.for("secretsd.omp.tokenFileName");
+
+/// The name of this thread's one token file, kept for the thread's lifetime:
+/// every claim, reclaim and re-key writes the same file.
+///
+/// The path never changes because omp gives its shells a copy of `process.env`
+/// taken only right after a session_start, session_switch or session_branch
+/// handler returns. A path exported from any later hook would not reach a
+/// shell until the next such event, and a path exported from the event itself
+/// would outlive a switch that then rolled back. A path that never changes is
+/// right either way, and so is the path a server spawned from this process's
+/// environment (an MCP stdio server) already holds. An LSP server a shared mux
+/// daemon spawned has that daemon's environment, not this one.
+///
+/// The name carries no session id: after a switch, another omp process can
+/// resume the session this one left, and it must not write or delete the file
+/// this process's shells still read.
+function tokenFileName(): string {
+	const realm = globalThis as Record<PropertyKey, unknown>;
+	const existing = realm[TOKEN_FILE_NAME_KEY];
+	if (typeof existing === "string") return existing;
+	const name = `omp-${process.pid}-${randomBytes(6).toString("hex")}`;
+	realm[TOKEN_FILE_NAME_KEY] = name;
+	return name;
+}
 
 /// The process-shared anchor accessor: the read/write seam every instance
 /// (and every test) uses instead of touching `globalThis` directly.
@@ -119,10 +144,10 @@ export function setAnchor(anchor: SharedAnchor | undefined): void {
 	else delete process.env.SECRETSD_SESSION_TOKEN_FILE;
 }
 
-function createAnchor(sessionID: string): SharedAnchor {
+function createAnchor(sessionID: string, owner: symbol): SharedAnchor {
 	const runtimeDir = resolveRuntimeDir(undefined, process.env.XDG_RUNTIME_DIR, process.getuid?.());
 	if (!runtimeDir) throw new Error("secretsd runtime directory unavailable");
-	const state = issueTokenFile(runtimeDir, sessionID);
+	const state = issueTokenFile(runtimeDir, tokenFileName());
 	const broker = new BrokerClient(resolveSocketPath(undefined, process.env.SECRETSD_SOCK, runtimeDir), (instance) => {
 		// A new instance id means the daemon restarted and dropped every
 		// registration; forget ours so the next use re-registers. Read the
@@ -137,32 +162,46 @@ function createAnchor(sessionID: string): SharedAnchor {
 	});
 	return {
 		ownerSessionId: sessionID,
-		tokenFileSessionId: sessionID,
+		owner,
 		state,
 		runtimeDir,
 		broker,
 		brokerInstance: "",
 		registered: false,
 		registration: null,
+		rotation: null,
 		abort: new AbortController(),
 	};
 }
 
-/// First `session_start` in the process wins ownership of the shared anchor;
+/// First `session_start` in the thread wins ownership of the shared anchor;
 /// every later instance (always a subagent) adopts it. The read-then-write is
 /// synchronous end to end -- no `await` in between -- so two in-process
 /// `session_start` handlers can never race this check.
-function claimOrAdoptAnchor(sessionID: string): { anchor: SharedAnchor; owner: boolean } {
+function claimOrAdoptAnchor(sessionID: string, owner: symbol): SharedAnchor {
 	const existing = getAnchor();
-	if (existing) return { anchor: existing, owner: false };
-	const anchor = createAnchor(sessionID);
+	if (existing) return existing;
+	const anchor = createAnchor(sessionID, owner);
 	setAnchor(anchor);
-	return { anchor, owner: true };
+	return anchor;
 }
 
 function ensureTokenFile(anchor: SharedAnchor): void {
 	if (!existsSync(anchor.state.tokenFile)) {
-		restoreTokenFile(anchor.runtimeDir, anchor.tokenFileSessionId, anchor.state);
+		restoreTokenFile(anchor.runtimeDir, tokenFileName(), anchor.state);
+	}
+}
+
+/// Best-effort UNREGISTER of `sessionID`, sent only when the live anchor is
+/// not registered under that same id. UNREGISTER names a session, not a token,
+/// so for a session this thread left and came back to, it would end the newer
+/// registration instead of the one being cleaned up.
+async function unregisterUnlessLive(broker: BrokerClient, sessionID: string): Promise<void> {
+	if (getAnchor()?.ownerSessionId === sessionID) return;
+	try {
+		await broker.unregister(sessionID);
+	} catch {
+		// Best-effort: daemon reaps dead pids on its own.
 	}
 }
 
@@ -205,11 +244,7 @@ async function ensureRegistered(anchor: SharedAnchor): Promise<SessionState> {
 				// believes this token is registered, but nobody here does.
 				// Compensate so it doesn't keep a live scope for an anchor
 				// this process has abandoned, and never flip `registered`.
-				try {
-					await anchor.broker.unregister(anchor.ownerSessionId);
-				} catch {
-					// Best-effort: daemon reaps dead pids on its own.
-				}
+				await unregisterUnlessLive(anchor.broker, anchor.ownerSessionId);
 				throw new Error("secretsd session ended during the request");
 			}
 			anchor.registered = true;
@@ -225,43 +260,53 @@ async function ensureRegistered(anchor: SharedAnchor): Promise<SessionState> {
 /// Retire `previous` and key the tree to session `id`. A new logical session
 /// is a new presence-proof scope (docs/design.md "Grant lifecycle"), so it gets
 /// a fresh token and a registration of its own rather than the retiring one's.
-/// Never throws: every caller is a hook whose failure would block the call it
-/// precedes.
-async function reKey(previous: SharedAnchor, id: string): Promise<void> {
-	let next: SharedAnchor;
+///
+/// The token file keeps the previous token, which the daemon still has
+/// registered, until the daemon has accepted the fresh one: shells and servers
+/// read the file whenever they like, so a token written before that would be
+/// refused. Returns whether the tree now acts as `id`. Never throws: every
+/// caller is a hook whose failure would block the call it precedes.
+async function reKey(previous: SharedAnchor, id: string): Promise<boolean> {
+	const state: SessionState = { token: randomBytes(32).toString("hex"), tokenFile: previous.state.tokenFile };
 	try {
-		next = {
-			...previous,
-			ownerSessionId: id,
-			// The same file as `previous` (see `tokenFileSessionId`), so nothing
-			// is removed here: the fresh token replaces the old one in place.
-			state: issueTokenFile(previous.runtimeDir, previous.tokenFileSessionId),
-			registered: false,
-			registration: null,
-			// A fresh controller: `next` is a new presence-proof scope, so it
-			// must not inherit `previous.abort`, which is about to fire.
-			abort: new AbortController(),
-		};
+		await previous.broker.register(state, id, process.pid);
 	} catch {
-		return; // Could not mint a fresh token; keep the retiring anchor intact.
+		return false; // Nothing has changed: the tree still acts as `previous`.
 	}
-	setAnchor(next);
+	try {
+		// Teardown may have retired `previous` while REGISTER was on the wire.
+		assertAnchorLive(previous);
+		restoreTokenFile(previous.runtimeDir, tokenFileName(), state);
+	} catch {
+		await unregisterUnlessLive(previous.broker, id);
+		return false;
+	}
+	setAnchor({
+		...previous,
+		ownerSessionId: id,
+		state,
+		registered: true,
+		registration: null,
+		rotation: null,
+		// A fresh controller: the new anchor is a new presence-proof scope, so
+		// it must not inherit `previous.abort`, which is about to fire.
+		abort: new AbortController(),
+	});
 	// Fence BEFORE unregistering: any `secrets_request` still in flight against
 	// `previous` must fail loudly rather than resurrect it via `reregister`.
 	previous.abort.abort();
-	if (previous.registered) {
-		try {
-			await previous.broker.unregister(previous.ownerSessionId);
-		} catch {
-			// Best-effort: daemon reaps dead pids on its own.
-		}
+	if (previous.registered) await unregisterUnlessLive(previous.broker, previous.ownerSessionId);
+	return true;
+}
+
+/// The live anchor once no re-key is in progress on it.
+async function settledAnchor(): Promise<SharedAnchor | undefined> {
+	let anchor = getAnchor();
+	while (anchor?.rotation) {
+		await anchor.rotation;
+		anchor = getAnchor();
 	}
-	try {
-		await ensureRegistered(next);
-	} catch {
-		// Broker down must not block the call that triggered the re-key; the
-		// next request (secrets_request or a bash spawn) reports why.
-	}
+	return anchor;
 }
 
 /// The side effects the bash hook performs on the way past, for every agent
@@ -401,17 +446,20 @@ export function brokerOnlyGuidance(key: string, sessionID: string, registered: b
 
 export default function secretsdOmpExtension(pi: ExtensionAPI) {
 	const z = pi.zod;
-	let isOwner = false;
-	let claimed = false;
+	// This instance's handle: an anchor whose `owner` is this symbol is the one
+	// this instance claimed, and only then may it re-key or tear it down.
+	const owner = Symbol("secretsd anchor owner");
 	// Captured at `session_start` so `secrets_request`'s lazy-reclaim path
 	// (getAnchor() undefined -- a failed/torn-down claim) has a session id to
 	// claim under when the call brings no context to read the live one from.
 	let ownSessionId: string | undefined;
-	// Set by a session-identity event and cleared by the next use that reads
-	// the live session id; `reKeying` is the re-key such a use started, which
-	// every use waits for. See `reKeyToLiveSession`.
-	let identityStale = false;
-	let reKeying: Promise<void> | undefined;
+	// Each session-identity event bumps `identityEvents`; a use that has brought
+	// the anchor up to date with the live session id records the count it saw
+	// then. The identity is stale while the two differ, so a re-key that failed
+	// is tried again at the next use, and an event that lands while a re-key
+	// runs is not lost. See `reKeyToLiveSession`.
+	let identityEvents = 0;
+	let settledEvents = 0;
 	const requestAbort = new AbortController();
 
 	function toolResult(key: string, outcome: RequestOutcome) {
@@ -433,21 +481,12 @@ export default function secretsdOmpExtension(pi: ExtensionAPI) {
 		const sessionID = ctx.sessionManager.getSessionId();
 		ownSessionId = sessionID;
 		try {
-			// Decide ownership at most once per instance -- a "reload"
-			// session_start firing again on an already-adopting (non-owner)
-			// instance must never re-run the first-wins race UNLESS the anchor
-			// itself is gone: a torn-down or never-claimed anchor stranding the
-			// whole tree is worse than a subagent claiming it, so ANY instance --
-			// owner or subagent -- that observes a missing anchor here may claim
-			// it (still the synchronous, race-free read-then-write below).
-			if (!claimed || !getAnchor()) {
-				const claim = claimOrAdoptAnchor(sessionID);
-				isOwner = claim.owner;
-				claimed = true;
-			}
-			const anchor = getAnchor();
-			if (!anchor) throw new Error("secretsd anchor unavailable");
-			await ensureRegistered(anchor);
+			// Adopts the anchor when there is one. When there is none (torn
+			// down, or never claimed), ANY instance -- owner or subagent -- may
+			// claim it: a missing anchor stranding the whole tree is worse than
+			// a subagent claiming it, and the claim is a synchronous,
+			// race-free read-then-write.
+			await ensureRegistered(claimOrAdoptAnchor(sessionID, owner));
 		} catch (err) {
 			// Broker down (or runtime dir unavailable) must not block the
 			// session; tools report the details.
@@ -465,20 +504,35 @@ export default function secretsdOmpExtension(pi: ExtensionAPI) {
 	/// event would leave a rolled-back session registered under a session that
 	/// never came to be, with its own registration and grants already gone.
 	///
+	/// Call this only where the host's session id is final: from a tool call
+	/// or a tool, which omp runs inside a turn, and starts a turn only once a
+	/// session transition has settled.
+	///
 	/// Only the owner re-keys: a subagent's own session id differs from the
 	/// anchor's by design, and it must never mint the tree a second identity.
 	async function reKeyToLiveSession(ctx: ExtensionContext | undefined): Promise<string | undefined> {
 		const id = ctx?.sessionManager.getSessionId();
-		if (id && isOwner && identityStale) {
-			identityStale = false;
-			const previous = getAnchor();
-			if (previous && id !== previous.ownerSessionId) reKeying = reKey(previous, id);
+		for (;;) {
+			// A shell about to spawn, or a request about to go out, acts with
+			// the settled identity, never one a re-key is about to retire.
+			const anchor = await settledAnchor();
+			// Another use may have started a re-key while this one resumed.
+			if (anchor !== getAnchor() || anchor?.rotation) continue;
+			const events = identityEvents;
+			if (!id || anchor?.owner !== owner || settledEvents === events) return id;
+			if (id === anchor.ownerSessionId) {
+				settledEvents = events;
+				return id;
+			}
+			const rotation = reKey(anchor, id).then((done) => {
+				if (done) settledEvents = events;
+			});
+			anchor.rotation = rotation.finally(() => {
+				anchor.rotation = null;
+			});
+			await anchor.rotation;
+			return id;
 		}
-		// Including a re-key a parallel call started: a shell about to spawn,
-		// or a request about to go out, acts with the settled identity rather
-		// than one whose fresh token the daemon has not accepted yet.
-		await reKeying;
-		return id;
 	}
 
 	// Side-effect only, by contract: omp owns the bash tool, its schema and its
@@ -494,15 +548,19 @@ export default function secretsdOmpExtension(pi: ExtensionAPI) {
 		if (event.toolName === "bash") refreshBrokerIdentity();
 	});
 
-	pi.on("user_bash", async (_event, ctx) => {
-		await reKeyToLiveSession(ctx);
+	// A `!` or RPC bash never re-keys: omp runs it at once, even while a
+	// session switch is still in flight, so the session id it would read may be
+	// one the switch then rolls back. Until the owner's next tool call re-keys,
+	// it acts with the previous identity, which is still registered.
+	pi.on("user_bash", async () => {
+		await settledAnchor();
 		refreshBrokerIdentity();
 	});
 
 	/// Registered below under every name a host may emit for a session id
 	/// change, because the hosts disagree.
 	const markIdentityStale = async () => {
-		identityStale = true;
+		identityEvents += 1;
 	};
 
 	// Each host declares only its own name for a session id change, and they
@@ -532,9 +590,8 @@ export default function secretsdOmpExtension(pi: ExtensionAPI) {
 		// A subagent's shutdown must never unregister the anchor: that would
 		// revoke every grant for the whole tree out from under the root and any
 		// sibling subagent still running. Only the owner tears it down.
-		if (!isOwner) return;
 		const anchor = getAnchor();
-		if (!anchor) return;
+		if (anchor?.owner !== owner) return;
 		// Fence BEFORE unregistering/removing the token file: any
 		// `secrets_request` still in flight must fail loudly rather than
 		// resurrect the anchor via `reregister` after teardown starts.
@@ -543,10 +600,13 @@ export default function secretsdOmpExtension(pi: ExtensionAPI) {
 			if (anchor.registered) await anchor.broker.unregister(anchor.ownerSessionId);
 		} catch {
 			// Best-effort: daemon reaps dead pids on its own.
-		} finally {
-			removeTokenFile(anchor.state);
-			setAnchor(undefined);
 		}
+		try {
+			removeTokenFile(anchor.state);
+		} catch {
+			// A file left behind holds a token the daemon no longer accepts.
+		}
+		setAnchor(undefined);
 	});
 
 	pi.registerTool({
@@ -577,9 +637,7 @@ export default function secretsdOmpExtension(pi: ExtensionAPI) {
 					if (requestAbort.signal.aborted || !sessionID) {
 						throw new Error("secretsd session not initialized");
 					}
-					const claim = claimOrAdoptAnchor(sessionID);
-					anchor = claim.anchor;
-					isOwner = claim.owner;
+					anchor = claimOrAdoptAnchor(sessionID, owner);
 				}
 				await ensureRegistered(anchor);
 				const status = await humanTierGate.status(params.key);
