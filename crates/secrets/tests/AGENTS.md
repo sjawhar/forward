@@ -19,7 +19,7 @@ a `mod.rs` would change how every existing file resolves.
 |---|---|
 | `broker.rs` | socket activation, dispatch, audit output, protocol errors |
 | `broker/foreign.rs` | sending one frame from a python3 child process, so the daemon pins a peer other than the test process (still inside any session the test registered); a reply without its newline fails the sender |
-| `broker/wait.rs` | waiting for a fixture's marker while the request that runs the fixture is in flight, and reading `/proc/net/unix` to tell a listening daemon socket from one that is only bound |
+| `broker/wait.rs` | waiting, with no time limit, for a fixture's marker while the request that runs the fixture is in flight, and for the daemon to accept a connection; `.config/nextest.toml` ends a run whose event never comes |
 | `broker/sources.rs` | source-root configuration, multi-source resolution, and ambiguity coverage |
 | `broker/capability.rs` | wiring for capability authorization tests |
 | `broker/capability/omp_scope.rs` | capability scopes resolved from the caller's nearest omp process |

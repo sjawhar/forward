@@ -40,50 +40,55 @@ fn attempt_lines() -> Vec<String> {
         .collect()
 }
 
-fn wait_for_attempts(count: usize) {
-    let Some(deadline) = Instant::now().checked_add(Duration::from_secs(10)) else {
-        panic!("attempt deadline is out of range");
-    };
-    while attempt_lines().len() < count {
-        assert!(Instant::now() < deadline, "decrypt attempt log did not arrive");
+/// Wait until the daemon has logged `count` decrypt attempts while `request`
+/// is in flight. The worker logs each attempt while it holds the state lock,
+/// before any waiter can answer (`src/server/worker.rs`), so a request that has
+/// answered has had all its attempts logged, and a short count then fails at
+/// once. Nothing here is bounded by time; see `.config/nextest.toml`.
+fn wait_for_attempts<T>(count: usize, request: &thread::JoinHandle<T>) {
+    loop {
+        let answered = request.is_finished();
+        let logged = attempt_lines().len();
+        if logged >= count {
+            return;
+        }
+        assert!(
+            !answered,
+            "the request answered after {logged} of {count} decrypt attempts"
+        );
         thread::sleep(Duration::from_millis(10));
     }
 }
 
 /// Wait until `GRANTS` lists a pending request for `key`, so the daemon holds
-/// it before the test acts. An exchange starts only while time is left, on its
-/// own thread, and its reply is taken only within that time, so the wait ends
-/// at its deadline even if the daemon stops answering mid-exchange. On a
-/// timeout the wait marker is created first, so no fake sops is left waiting.
-fn wait_for_pending_request(harness: &Harness, key: &str) {
-    let Some(deadline) = Instant::now().checked_add(Duration::from_secs(5)) else {
-        panic!("pending request deadline is out of range");
-    };
+/// it before the test acts. `request` is the request that should be queued: if
+/// it had answered before a listing that does not show it, it can never be
+/// pending, and the wait fails at once. Nothing here is bounded by time;
+/// `.config/nextest.toml` ends a wedged daemon's run. On failure the wait
+/// marker is created first, so no fake sops is left waiting for it.
+fn wait_for_pending_request<T>(harness: &Harness, key: &str, request: &thread::JoinHandle<T>) {
     let row = format!("request\t{key}\t");
-    let mut listing = String::new();
-    let left = || Some(deadline.saturating_duration_since(Instant::now())).filter(|t| !t.is_zero());
-    while let Some(remaining) = left() {
-        let (sender, receiver) = std::sync::mpsc::channel();
-        let socket = harness.socket().clone();
-        thread::spawn(move || sender.send(send_to(&socket, "GRANTS")));
-        let Ok((_, payload)) = receiver.recv_timeout(remaining) else {
-            break;
-        };
-        listing = String::from_utf8(payload).unwrap();
+    loop {
+        let answered = request.is_finished();
+        let (_, payload) = harness.send("GRANTS");
+        let listing = String::from_utf8(payload).unwrap();
         if listing
             .lines()
             .any(|line| line.starts_with(&row) && line.contains("\tpending, id "))
         {
             return;
         }
+        if answered {
+            std::fs::write(harness.wait_marker(), b"release").unwrap();
+            panic!("the request for {key} answered before it was ever pending:\n{listing}");
+        }
         thread::sleep(Duration::from_millis(10));
     }
-    std::fs::write(harness.wait_marker(), b"release").unwrap();
-    panic!("no pending request for {key} within 5 s:\n{listing}");
 }
 
 fn assert_two_attempts(label: &str) {
-    wait_for_attempts(2);
+    // Callers hold the reply, and the worker logs each attempt before any
+    // waiter can answer, so both lines are already written.
     let attempts = attempt_lines();
     assert_eq!(attempts.len(), 2, "{attempts:#?}");
     let [first, second] = attempts.as_slice() else {

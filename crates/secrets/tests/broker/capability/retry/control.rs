@@ -17,7 +17,7 @@ fn retry_two_scopes_do_not_block_a_later_successful_request() {
         format!("GET\tkey=ALWAYS_KEY\ttoken={}", token(TOKEN_A)),
     );
     wait_for_marker(harness.sops_attempt_marker(), &first);
-    wait_for_attempts(1);
+    wait_for_attempts(1, &first);
     let started = Instant::now();
 
     let (reply, value) = harness.send(&format!("GET\tkey=OK_KEY\ttoken={}", token(TOKEN_B)));
@@ -46,7 +46,7 @@ fn retry_deny_between_attempts_stops_further_sops_calls() {
         format!("AUTHORIZE\tcap=browser\ttoken={}", token(TOKEN_A)),
     );
     wait_for_marker(harness.sops_attempt_marker(), &authorization);
-    wait_for_attempts(1);
+    wait_for_attempts(1, &authorization);
 
     let (denied, _) = harness.send("DENY\tid=1");
     let (reply, _) = authorization.join().unwrap();
@@ -95,7 +95,7 @@ fn retry_lock_between_attempts_stops_further_sops_calls() {
         format!("AUTHORIZE\tcap=browser\ttoken={}", token(TOKEN_A)),
     );
     wait_for_marker(harness.sops_attempt_marker(), &authorization);
-    wait_for_attempts(1);
+    wait_for_attempts(1, &authorization);
 
     let (locked, _) = harness.send("LOCK");
     let (reply, _) = authorization.join().unwrap();
@@ -126,7 +126,7 @@ fn retry_lock_keeps_a_never_attempted_token_request() {
         &harness,
         format!("GET\tkey=SECOND_KEY\ttoken={}", token(TOKEN_B)),
     );
-    wait_for_pending_request(&harness, "SECOND_KEY");
+    wait_for_pending_request(&harness, "SECOND_KEY", &second);
 
     let (locked, _) = harness.send("LOCK");
     std::fs::write(harness.wait_marker(), b"release").unwrap();
