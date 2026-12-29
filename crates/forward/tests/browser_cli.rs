@@ -96,9 +96,11 @@ fn a_missing_session_token_file_refuses_before_either_socket() {
     let config = runtime.join("config.toml");
     std::fs::write(&config, "").unwrap();
     let token_file = runtime.join("missing.token");
-    // Keep a process named omp above forward to make the tokenless path reachable.
+    // Keep a process named omp above forward to make the tokenless path reachable. A symlink,
+    // not a copy: exec takes the name from the path, and no descriptor can hold it open for
+    // writing, so a parallel fork cannot make the exec fail with ETXTBSY.
     let omp = runtime.join("omp");
-    std::fs::copy("/bin/sh", &omp).unwrap();
+    std::os::unix::fs::symlink("/bin/sh", &omp).unwrap();
 
     let output = Command::new(&omp)
         .args(["-c", "\"$@\"; exit $?", "omp"])
@@ -121,6 +123,6 @@ fn a_missing_session_token_file_refuses_before_either_socket() {
     assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains(token_file.to_str().unwrap()), "{stderr}");
-    assert!(stderr.contains("has ended or moved on"), "{stderr}");
+    assert!(stderr.contains("does not exist"), "{stderr}");
     assert!(stderr.contains("current session's own shell"), "{stderr}");
 }

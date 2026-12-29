@@ -97,7 +97,7 @@ pub enum BrokerError {
     )]
     EmptySessionTokenPath,
     #[error(
-        "forward: session token file {path:?} does not exist. The session that owned it has ended or moved on. Run the command from the current session's own shell."
+        "forward: session token file {path:?} does not exist. Run the command from the current session's own shell."
     )]
     MissingSessionTokenFile { path: PathBuf },
     #[error(

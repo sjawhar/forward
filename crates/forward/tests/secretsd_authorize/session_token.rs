@@ -28,7 +28,7 @@ fn authorize_refuses_a_missing_token_file() {
     let token_file = broker.dir.path().join("missing.token");
     let error = refuse_before_connecting(broker, &token_file).to_string();
     assert!(error.contains(token_file.to_str().unwrap()), "{error}");
-    assert!(error.contains("has ended or moved on"), "{error}");
+    assert!(error.contains("does not exist"), "{error}");
     assert!(error.contains("current session's own shell"), "{error}");
 }
 
