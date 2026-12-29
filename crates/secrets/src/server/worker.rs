@@ -127,7 +127,7 @@ pub(super) fn worker(shared: &Shared) {
         let (mutex, condvar) = &**shared;
         let mut state = lock_state(mutex);
         state.kill_active(request_id);
-        finish_attempt(&mut state, job, decrypted);
+        finish_attempt(&mut state, job, decrypted, Instant::now());
         tracing::info!(
             request_id = ?request_id,
             attempt,

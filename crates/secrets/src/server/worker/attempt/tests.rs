@@ -2,12 +2,13 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use super::{Job, State, finish_attempt};
-use crate::decrypt::AttemptError;
+use crate::decrypt::{AttemptError, DecryptedHumanFile};
 use crate::grants::Scope;
 use crate::proto::ErrCode;
 use crate::requests::retry::MIN_RETRY_DELAY;
 use crate::requests::{RequestId, RequestState};
-use crate::secret::SecretName;
+use crate::secret::{SecretBytes, SecretName};
+use crate::store::{FileIdentity, FileTimestamp};
 
 fn state(directory: &Path) -> State {
     State::new(crate::Config {
@@ -67,6 +68,7 @@ fn retry_a_killed_attempt_keeps_the_last_real_failure() {
         &mut state,
         first_job,
         Err(AttemptError::unreachable_probe()),
+        start,
     );
     assert_eq!(state.queue.state_of(id), Some(RequestState::Pending));
     assert_eq!(state.failures, vec![(id, ErrCode::YubikeyUnreachable)]);
@@ -81,9 +83,65 @@ fn retry_a_killed_attempt_keeps_the_last_real_failure() {
         &mut state,
         second_job,
         Err(AttemptError::from(ErrCode::Internal)),
+        later,
     );
 
     // Then a coalesced waiter still reads the unreachable key, not the kill.
     assert_eq!(state.queue.state_of(id), Some(RequestState::TimedOut));
     assert_eq!(state.failures, vec![(id, ErrCode::YubikeyUnreachable)]);
+}
+
+/// Settle a successful decrypt one second before or after its request's ttl,
+/// and return the request's state and whether a grant then exists.
+fn settle_a_successful_decrypt(after_the_ttl: bool) -> (Option<RequestState>, bool) {
+    let directory = tempfile::tempdir().unwrap();
+    let mut state = state(directory.path());
+    let key = SecretName::parse("DEEL_API_KEY").unwrap();
+    let scope = Scope::Tty {
+        tty: directory.path().display().to_string(),
+        boot_id: "test-boot".to_owned(),
+    };
+    let start = Instant::now();
+    let id = state
+        .queue
+        .enqueue(scope.clone(), key.clone(), start, None)
+        .unwrap();
+    let generation = state.queue.mark_decrypting(id, start).unwrap();
+    let job = job(&state, id, generation, 1, &scope);
+    let ttl = state.config.request_ttl;
+    let offset = if after_the_ttl {
+        ttl.checked_add(Duration::from_secs(1))
+    } else {
+        ttl.checked_sub(Duration::from_secs(1))
+    };
+    let settled = offset.and_then(|offset| start.checked_add(offset)).unwrap();
+    let decrypted = DecryptedHumanFile {
+        source: "test".to_owned(),
+        identity: FileIdentity::new(1, 2, 3, FileTimestamp::new(4, 5), FileTimestamp::new(6, 7)),
+        value: SecretBytes::from_vec(b"value".to_vec()),
+    };
+    finish_attempt(&mut state, job, Ok(decrypted), settled);
+    let granted = state.grants.lookup(&scope, &key, settled).is_some();
+    (state.queue.state_of(id), granted)
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn a_decrypt_that_lands_after_the_request_ttl_grants_nothing() {
+    // A waiter answers TIMEOUT at its request's deadline, but the worker can
+    // take the state lock first. The outcome then hung on which thread won:
+    // a grant, or a timeout.
+    assert_eq!(
+        settle_a_successful_decrypt(true),
+        (Some(RequestState::TimedOut), false)
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn a_decrypt_that_lands_within_the_request_ttl_grants() {
+    assert_eq!(
+        settle_a_successful_decrypt(false),
+        (Some(RequestState::Granted), true)
+    );
 }
