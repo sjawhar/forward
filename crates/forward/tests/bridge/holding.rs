@@ -1,7 +1,9 @@
 use std::io::{Read as _, Write as _};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
+
+use socket2::{Domain, Protocol, Socket, Type};
 
 use forward::bridge::{Armed, HoldError, hold, serve_arming};
 
@@ -27,6 +29,31 @@ fn connect_through(bridge_port: u16, port: u16) -> TcpStream {
         .write_all(format!("CONNECT {port}\n").as_bytes())
         .unwrap();
     client
+}
+
+/// A loopback socket bound to `port` (0 for any free port) with SO_REUSEADDR.
+fn loopback_socket(port: u16) -> Socket {
+    let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+    socket.set_reuse_address(true).unwrap();
+    socket
+        .bind(&SocketAddr::from((Ipv4Addr::LOCALHOST, port)).into())
+        .unwrap();
+    socket
+}
+
+/// Reserve a free loopback port without listening on it, and return the
+/// reservation with the port. A connection to the port is refused, and while
+/// the reservation lives the kernel gives the port to no socket that asks for
+/// a free one, so no other test or process can start listening there.
+fn reserve_port() -> (Socket, u16) {
+    let reservation = loopback_socket(0);
+    let port = reservation
+        .local_addr()
+        .unwrap()
+        .as_socket()
+        .unwrap()
+        .port();
+    (reservation, port)
 }
 
 #[test]
@@ -190,10 +217,7 @@ fn nothing_listening_refuses_the_connection_and_keeps_the_hold() {
     // Given: a held port with no server behind it yet.
     let dir = tempfile::tempdir().unwrap();
     let (bridge_port, path) = spawn_bridge_with_arming(&dir);
-    let port = {
-        let probe = TcpListener::bind("127.0.0.1:0").unwrap();
-        probe.local_addr().unwrap().port()
-    };
+    let (reservation, port) = reserve_port();
     let held = hold(&path, port).unwrap();
     std::thread::spawn(move || held.serve());
 
@@ -204,7 +228,15 @@ fn nothing_listening_refuses_the_connection_and_keeps_the_hold() {
     assert_refused(&mut early, "REFUSED\n");
 
     // ...and the hold survives, so the server starting later is reachable.
-    let server = TcpListener::bind(("127.0.0.1", port)).unwrap();
+    // The server binds while the reservation still holds the port: both set
+    // SO_REUSEADDR and the reservation never listens, so the port is not free
+    // at any point.
+    let server: TcpListener = {
+        let socket = loopback_socket(port);
+        socket.listen(1).unwrap();
+        socket.into()
+    };
+    drop(reservation);
     std::thread::spawn(move || {
         let (mut stream, _) = server.accept().unwrap();
         stream.write_all(b"up").unwrap();
