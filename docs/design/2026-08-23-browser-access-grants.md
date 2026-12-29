@@ -71,11 +71,15 @@ ancestor is selected whatever its arguments say. A process named
 while it runs still counts, because the kernel does not change its name.
 `omp --resume` supplies only the session label for reporting. A name that begins
 `omp ` belongs to one of omp's own helper processes, which name themselves: the
-launch broker reads `omp daemon brok`, the LSP multiplexer `omp lsp mux`. The
+launch broker as `omp daemon brok`, the LSP multiplexer as `omp lsp mux`. The
 launch broker and the multiplexer serve more than one session, and the omp
 above each is whichever session started it, so the walk stops at a helper and
-finds no omp; the session label stops there too. If the walk finds no omp
-process, the CLI's immediate parent remains the anchor.
+finds no omp; the session label stops there too. The walk reads the name the
+kernel holds at the time. Some omp builds overwrite a helper's name with `omp`
+during startup (omp 18.18.6-sami.20261226-071350 did so for the LSP multiplexer:
+it reaches readiness named `omp`); the walk then treats that helper as an omp
+and anchors there, as it did before helpers were recognized. If the walk finds
+no eligible omp process, the CLI's immediate parent remains the anchor.
 
 The short-lived grant CLI is not the anchor: it exits immediately, so making it
 the boundary would refuse every later browser connection. The relay resolves
