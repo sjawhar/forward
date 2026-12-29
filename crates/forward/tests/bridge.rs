@@ -6,6 +6,8 @@ use std::time::Duration;
 mod arming;
 #[path = "bridge/holding.rs"]
 mod holding;
+#[path = "bridge/reserve.rs"]
+mod reserve;
 #[path = "bridge/security.rs"]
 mod security;
 

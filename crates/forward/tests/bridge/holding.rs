@@ -1,10 +1,11 @@
 use std::io::{Read as _, Write as _};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 
 use forward::bridge::{Armed, HoldError, hold, serve_arming};
 
+use super::reserve::{bound_socket, reserve_port};
 use super::{assert_refused, read_reply, spawn_bridge, spawn_echo_upstream};
 
 /// A bridge and its arming socket sharing one armed set, as `forward serve` runs them.
@@ -190,10 +191,7 @@ fn nothing_listening_refuses_the_connection_and_keeps_the_hold() {
     // Given: a held port with no server behind it yet.
     let dir = tempfile::tempdir().unwrap();
     let (bridge_port, path) = spawn_bridge_with_arming(&dir);
-    let port = {
-        let probe = TcpListener::bind("127.0.0.1:0").unwrap();
-        probe.local_addr().unwrap().port()
-    };
+    let (reservations, port) = reserve_port();
     let held = hold(&path, port).unwrap();
     std::thread::spawn(move || held.serve());
 
@@ -204,7 +202,14 @@ fn nothing_listening_refuses_the_connection_and_keeps_the_hold() {
     assert_refused(&mut early, "REFUSED\n");
 
     // ...and the hold survives, so the server starting later is reachable.
-    let server = TcpListener::bind(("127.0.0.1", port)).unwrap();
+    // The server binds while the reservations still hold the port: they and it
+    // set SO_REUSEADDR and they never listen, so the port is free at no point.
+    let server: TcpListener = {
+        let socket = bound_socket(SocketAddr::from((Ipv4Addr::LOCALHOST, port))).unwrap();
+        socket.listen(1).unwrap();
+        socket.into()
+    };
+    drop(reservations);
     std::thread::spawn(move || {
         let (mut stream, _) = server.accept().unwrap();
         stream.write_all(b"up").unwrap();
