@@ -346,6 +346,44 @@ export function brokerOnlyGuidance(key: string, sessionID: string, registered: b
 	].join("\n");
 }
 
+/// omp's session reducer that keeps nothing. Before `session_start`,
+/// `session_switch`, `session_branch` and `resources_discover`, omp reads
+/// every entry of a session it resumed from its newest compaction for each
+/// extension that handles one of them and registers no reducer: on a 592 MB
+/// session that made a restart take 29-33 s to its first prompt instead of
+/// 4-6 s. These handlers read only the session id, so the reducer needs no
+/// state.
+export const readsNoHistory = {
+	id: "secretsd.reads-no-history",
+	version: 1,
+	scope: "path",
+	retains: "nothing: secretsd reads no entry before a compaction's cut",
+	init: (): Record<string, never> => ({}),
+	step: (): void => {},
+	read: (): undefined => undefined,
+	validate: (state: unknown): state is Record<string, never> =>
+		typeof state === "object" && state !== null && !Array.isArray(state) && Object.keys(state).length === 0,
+} as const;
+
+/// Registers `readsNoHistory` where the host has session reducers. The pinned
+/// upstream types and an omp older than session reducers have no
+/// `registerSessionReducer`, so it is called by name. omp refuses an id that
+/// another copy of this extension, loaded from another path, registered: the
+/// refusal is logged, and resumes then read every entry, as before.
+function declareReadsNoHistory(pi: ExtensionAPI): void {
+	const register = Reflect.get(pi, "registerSessionReducer");
+	if (typeof register !== "function") return;
+	try {
+		Reflect.apply(register, pi, [readsNoHistory]);
+	} catch (error) {
+		const logger = Reflect.get(pi, "logger") as { warn?: (message: string, fields?: object) => void } | undefined;
+		logger?.warn?.("secretsd: the host refused its session reducer, so a resumed session reads every entry first", {
+			id: readsNoHistory.id,
+			error: error instanceof Error ? error.message : String(error),
+		});
+	}
+}
+
 export default function secretsdOmpExtension(pi: ExtensionAPI) {
 	const z = pi.zod;
 	let isOwner = false;
@@ -355,6 +393,7 @@ export default function secretsdOmpExtension(pi: ExtensionAPI) {
 	// own session id to claim under, without re-deriving it from `ctx`.
 	let ownSessionId: string | undefined;
 	const requestAbort = new AbortController();
+	declareReadsNoHistory(pi);
 
 	function toolResult(key: string, outcome: RequestOutcome) {
 		const text = guidance(outcome);
