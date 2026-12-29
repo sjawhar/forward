@@ -194,13 +194,19 @@ type FakeTool = {
 type FakeHandler = (event: unknown, ctx: unknown) => unknown;
 
 /// A minimal `ExtensionAPI` double: `secretsdOmpExtension` only calls `zod`,
-/// `on`, and `registerTool`, so nothing else needs a fake. Cast at the library
-/// boundary: this object intentionally implements a strict subset of
-/// `ExtensionAPI`.
-function fakePi(): { pi: ExtensionAPI; handlers: Record<string, FakeHandler>; tools: Record<string, FakeTool> } {
+/// `on`, and `registerTool`, so nothing else needs a fake. `host` adds the
+/// members only some hosts have, such as omp's `registerSessionReducer`. Cast
+/// at the library boundary: this object intentionally implements a strict
+/// subset of `ExtensionAPI`.
+function fakePi(host: Record<string, unknown> = {}): {
+	pi: ExtensionAPI;
+	handlers: Record<string, FakeHandler>;
+	tools: Record<string, FakeTool>;
+} {
 	const handlers: Record<string, FakeHandler> = {};
 	const tools: Record<string, FakeTool> = {};
 	const double = {
+		...host,
 		zod: z,
 		on(event: string, handler: FakeHandler) {
 			handlers[event] = handler;
@@ -210,6 +216,48 @@ function fakePi(): { pi: ExtensionAPI; handlers: Record<string, FakeHandler>; to
 		},
 	};
 	return { pi: double as unknown as ExtensionAPI, handlers, tools };
+}
+
+/// omp's `SessionReducer`: the members omp calls on one.
+type FakeReducer = {
+	id: string;
+	version: number;
+	scope: string;
+	retains: string;
+	init(): unknown;
+	step(state: unknown, entry: unknown, context: { onPath: boolean }): void;
+	read(state: unknown, now: number, query: unknown): unknown;
+	validate(state: unknown): boolean;
+};
+
+/// The session manager omp hands an extension in a session it resumed from
+/// its newest compaction: the id answers, and every other member throws omp's
+/// fence, as a read of an entry before the compaction's cut does. `reads`
+/// names each member asked for; `loads` each `loadHistory` reason.
+function fencedSessionManager(sessionID: string): { manager: object; reads: string[]; loads: string[] } {
+	const reads: string[] = [];
+	const loads: string[] = [];
+	const manager = new Proxy(
+		{},
+		{
+			get(_target, member) {
+				if (member === "getSessionId") return () => sessionID;
+				if (member === "isHistoryLoaded") return () => false;
+				if (member === "loadHistory") {
+					return async (reason?: string) => {
+						loads.push(String(reason));
+					};
+				}
+				reads.push(String(member));
+				return () => {
+					const fence = new Error(`${String(member)}: walk a branch past the newest compaction's cut`);
+					fence.name = "SessionHistoryNotLoadedError";
+					throw fence;
+				};
+			},
+		},
+	);
+	return { manager, reads, loads };
 }
 
 /// Mount one `secretsdOmpExtension` instance and drive its `session_start`,
@@ -560,6 +608,77 @@ test("resources_discover advertises the package's real skills directory", async 
 	expect(result.skillPaths).toHaveLength(1);
 	expect(existsSync(result.skillPaths[0] as string)).toBe(true);
 	expect(existsSync(join(result.skillPaths[0] as string, "using-secrets", "SKILL.md"))).toBe(true);
+});
+
+/// The events before which omp loads every entry of a session for an
+/// extension that handles one of them and registered no session reducer
+/// (oh-my-pi's extensions/runner.ts, "extension hook without a reducer").
+const HISTORY_LOADING_EVENTS = ["session_start", "session_switch", "session_branch", "resources_discover"];
+
+test("on omp, secretsd registers a session reducer that keeps nothing, so a resume loads no older entries for it", () => {
+	const reducers: FakeReducer[] = [];
+	const { pi, handlers } = fakePi({ registerSessionReducer: (reducer: FakeReducer) => reducers.push(reducer) });
+	secretsdOmpExtension(pi);
+
+	// Without a reducer, each of these handlers made omp read a resumed
+	// session's whole transcript before its first prompt: 29-33 s instead of
+	// 4-6 s for a 592 MB session.
+	expect(HISTORY_LOADING_EVENTS.filter((event) => event in handlers)).not.toHaveLength(0);
+	expect(reducers).toHaveLength(1);
+	const [reducer] = reducers as [FakeReducer];
+	expect(reducer.scope).toBe("path");
+	const state = reducer.init();
+	reducer.step(state, { type: "message", id: "a" }, { onPath: true });
+	expect(reducer.read(state, Date.now(), undefined)).toBeUndefined();
+	// A compaction's resume record stores the state as JSON, and a resume
+	// validates what it reads back.
+	expect(reducer.validate(JSON.parse(JSON.stringify(state)))).toBe(true);
+	expect(reducer.validate({ kept: "something" })).toBe(false);
+});
+
+test("a resumed session starts, registers and re-keys without reading an entry before the cut", async () => {
+	setup();
+	const broker = fakeBroker(process.env.SECRETSD_SOCK as string);
+	const { pi, handlers } = fakePi({ registerSessionReducer: () => {} });
+	secretsdOmpExtension(pi);
+	const notifications: string[] = [];
+	const ui = { notify: (message: string) => notifications.push(message) };
+
+	const start = fencedSessionManager("root-session");
+	await handlers.session_start(undefined, { sessionManager: start.manager, ui });
+	const rekey = fencedSessionManager("root-session-2");
+	await handlers.session_switch(undefined, { sessionManager: rekey.manager, ui });
+	await handlers.resources_discover(undefined, undefined);
+
+	expect([...start.reads, ...rekey.reads]).toEqual([]);
+	expect([...start.loads, ...rekey.loads]).toEqual([]);
+	expect(notifications).toEqual([]);
+	expect(redactFrames(broker.received.filter((line) => line.startsWith("REGISTER\t")))).toEqual([
+		`REGISTER\ttoken=<TOKEN>\tsession=root-session\tpid=${process.pid}`,
+		`REGISTER\ttoken=<TOKEN>\tsession=root-session-2\tpid=${process.pid}`,
+	]);
+});
+
+test("a host that refuses the reducer still loads secretsd, and says why its resumes read every entry", async () => {
+	setup();
+	fakeBroker(process.env.SECRETSD_SOCK as string);
+	const warnings: string[] = [];
+	const { pi, handlers } = fakePi({
+		// omp refuses an id another copy of the extension, loaded from another
+		// path, already registered.
+		registerSessionReducer: () => {
+			throw new Error('session reducer "secretsd.reads-no-history" belongs to another owner');
+		},
+		logger: { warn: (message: string) => warnings.push(message) },
+	});
+	secretsdOmpExtension(pi);
+
+	await handlers.session_start(undefined, {
+		sessionManager: { getSessionId: () => "root-session" },
+		ui: { notify: () => {} },
+	});
+	expect(getAnchor()?.registered).toBe(true);
+	expect(warnings).toHaveLength(1);
 });
 
 test("the process environment mirrors the anchor's token file across claim, re-key, and teardown", async () => {
