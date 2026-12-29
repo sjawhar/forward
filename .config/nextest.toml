@@ -16,3 +16,13 @@ serial-daemon = { max-threads = 1 }
 [[profile.default.overrides]]
 filter = 'binary(daemon) or binary(pcsc) or binary(pulse)'
 test-group = 'serial-daemon'
+
+# The secrets test harness waits on events, with no time limit of its own: a
+# marker published, a request or child ended, a decrypt attempt logged, the
+# daemon accepting a connection (crates/secrets/tests/broker/wait.rs). A limit
+# in the test would fail a healthy run on a slow enough box, so the hang limit
+# is here instead. It ends a test whose event never comes; no test in the
+# package runs for more than seconds.
+[[profile.default.overrides]]
+filter = 'package(secrets)'
+slow-timeout = { period = "60s", terminate-after = 3 }

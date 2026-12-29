@@ -285,3 +285,22 @@ impl Fixture {
     }
 }
 
+impl Fixture {
+    /// Wait until every marker exists, which a fixture publishes by rename, or
+    /// until `child` exits first, when no marker can still appear. Returns
+    /// whether every marker appeared. Nothing here is bounded by time: a
+    /// healthy run ends on its event however slow the box is, and a wedged
+    /// child is ended by the runner's `slow-timeout` (`.config/nextest.toml`).
+    fn wait_for_markers(child: &mut std::process::Child, markers: &[&Path]) -> bool {
+        let all = || markers.iter().all(|marker| marker.exists());
+        while !all() {
+            if child.try_wait().ok().flatten().is_some() {
+                // Look again: a marker may have landed just before the exit.
+                return all();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        true
+    }
+}
+

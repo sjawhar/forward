@@ -9,7 +9,7 @@ fn retry_deny_during_a_failing_attempt_stays_denied() {
         &harness,
         format!("AUTHORIZE\tcap=browser\ttoken={}", token(TOKEN_A)),
     );
-    wait_for_path(harness.sops_attempt_marker());
+    wait_for_marker(harness.sops_attempt_marker(), &authorization);
 
     let (denied, _) = harness.send("DENY\tid=1");
     std::fs::write(harness.wait_marker(), b"release").unwrap();
@@ -34,7 +34,7 @@ fn retry_expiry_during_a_failing_attempt_stays_timed_out() {
         &harness,
         format!("AUTHORIZE\tcap=browser\ttoken={}", token(TOKEN_A)),
     );
-    wait_for_path(harness.sops_attempt_marker());
+    wait_for_marker(harness.sops_attempt_marker(), &authorization);
 
     let (reply, _) = authorization.join().unwrap();
 
