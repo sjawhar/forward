@@ -5,7 +5,8 @@
  * ExtensionAPI, and imports the protocol client from it so the broker protocol
  * stays single-sourced:
  *
- * - registers the session with the secretsd broker and writes its token file
+ * - registers the session tree as `<sessionID>_<16 lowercase hex>` and writes
+ *   the token to `<runtime>/secretsd/<registration name>.token`
  * - mirrors SECRETSD_SESSION_TOKEN_FILE into the omp process environment, which
  *   is how every child inherits the tree's broker identity: agent shells (omp
  *   rebuilds its cached shell spawn environment from it), MCP stdio servers and
@@ -18,9 +19,10 @@
  *   secretsd: it refuses with the Legion credential broker command instead
  *   (see `HumanTierGate`)
  * - exposes the bundled using-secrets skill
- * - unregisters and removes the token file on shutdown
+ * - on owner shutdown, aborts requests and removes the token file before
+ *   attempting to unregister that anchor
  *
- * Session IDs: omp mints UUIDv7s, which satisfy the plugin's SESSION_ID_PATTERN.
+ * omp mints UUIDv7 session IDs, which fit SESSION_ID_PATTERN with the suffix.
  *
  * Process-shared identity: omp re-invokes `loadExtensions` for every
  * in-process subagent session, so each Extension binds to THAT session's own
@@ -44,6 +46,7 @@
  * whole in-process session tree.
  */
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -68,11 +71,15 @@ const extensionDir = dirname(fileURLToPath(import.meta.url));
 // a directory that does not exist; omp's own plugin sub-discovery masked it.
 const SKILLS_DIRECTORY = resolve(extensionDir, "../../skills");
 
+// Leave time within omp's 2 s shutdown handler cap for local teardown.
+const SHUTDOWN_TIMEOUT_MS = 1_000;
+
 /// The process-wide identity every `secretsdOmpExtension` instance shares: one
 /// token, one broker registration, one BrokerClient, regardless of how many
 /// in-process sessions (root + subagents) load this extension.
 export type SharedAnchor = {
 	ownerSessionId: string;
+	registrationName: string;
 	state: SessionState;
 	runtimeDir: string;
 	broker: BrokerClient;
@@ -109,10 +116,23 @@ export function setAnchor(anchor: SharedAnchor | undefined): void {
 	else delete process.env.SECRETSD_SESSION_TOKEN_FILE;
 }
 
+/// The longest name `SESSION_ID_PATTERN` admits, and the random suffix's share of it.
+const REGISTRATION_NAME_MAX = 128;
+const SUFFIX = "_0123456789abcdef".length;
+
+/// A registration name of the anchor's own: the session ID, cut to leave room for a
+/// random suffix, so an `UNREGISTER` naming it can never reach another anchor's
+/// registration. A session ID the plugin accepted before the suffix still fits:
+/// the cut keeps its first character and its alphabet.
+function issueAnchorIdentity(runtimeDir: string, ownerSessionId: string) {
+	const prefix = ownerSessionId.slice(0, REGISTRATION_NAME_MAX - SUFFIX);
+	const registrationName = `${prefix}_${randomBytes(8).toString("hex")}`;
+	return { ownerSessionId, registrationName, state: issueTokenFile(runtimeDir, registrationName) };
+}
+
 function createAnchor(sessionID: string): SharedAnchor {
 	const runtimeDir = resolveRuntimeDir(undefined, process.env.XDG_RUNTIME_DIR, process.getuid?.());
 	if (!runtimeDir) throw new Error("secretsd runtime directory unavailable");
-	const state = issueTokenFile(runtimeDir, sessionID);
 	const broker = new BrokerClient(resolveSocketPath(undefined, process.env.SECRETSD_SOCK, runtimeDir), (instance) => {
 		// A new instance id means the daemon restarted and dropped every
 		// registration; forget ours so the next use re-registers. Read the
@@ -126,8 +146,7 @@ function createAnchor(sessionID: string): SharedAnchor {
 		anchor.brokerInstance = instance;
 	});
 	return {
-		ownerSessionId: sessionID,
-		state,
+		...issueAnchorIdentity(runtimeDir, sessionID),
 		runtimeDir,
 		broker,
 		brokerInstance: "",
@@ -151,7 +170,7 @@ function claimOrAdoptAnchor(sessionID: string): { anchor: SharedAnchor; owner: b
 
 function ensureTokenFile(anchor: SharedAnchor): void {
 	if (!existsSync(anchor.state.tokenFile)) {
-		restoreTokenFile(anchor.runtimeDir, anchor.ownerSessionId, anchor.state);
+		restoreTokenFile(anchor.runtimeDir, anchor.registrationName, anchor.state);
 	}
 }
 
@@ -187,7 +206,7 @@ async function ensureRegistered(anchor: SharedAnchor): Promise<SessionState> {
 	// anchor.
 	assertAnchorLive(anchor);
 	const registration = anchor.broker
-		.register(anchor.state, anchor.ownerSessionId, process.pid)
+		.register(anchor.state, anchor.registrationName, process.pid)
 		.then(async () => {
 			if (getAnchor() !== anchor || anchor.abort.signal.aborted) {
 				// Retired while REGISTER was on the wire: the daemon now
@@ -195,9 +214,9 @@ async function ensureRegistered(anchor: SharedAnchor): Promise<SessionState> {
 				// Compensate so it doesn't keep a live scope for an anchor
 				// this process has abandoned, and never flip `registered`.
 				try {
-					await anchor.broker.unregister(anchor.ownerSessionId);
+					await anchor.broker.unregister(anchor.registrationName);
 				} catch {
-					// Best-effort: daemon reaps dead pids on its own.
+					// Best effort when the daemon is unreachable.
 				}
 				throw new Error("secretsd session ended during the request");
 			}
@@ -225,7 +244,7 @@ async function ensureRegistered(anchor: SharedAnchor): Promise<SessionState> {
 /// bash call in the transcript would open with the token path.
 export function refreshBrokerIdentity(): void {
 	const anchor = getAnchor();
-	if (!anchor) return;
+	if (!anchor || anchor.abort.signal.aborted) return;
 	// Fired, not awaited: this resolves after the command it precedes has
 	// already spawned. What it buys is the NEXT call -- if the daemon
 	// restarted, the probe's handshake carries a new instance id, which flips
@@ -417,7 +436,7 @@ export default function secretsdOmpExtension(pi: ExtensionAPI) {
 		if (!isOwner) return;
 		const id = ctx.sessionManager.getSessionId();
 		const previous = getAnchor();
-		if (!id || !previous || id === previous.ownerSessionId) return;
+		if (!id || !previous || previous.abort.signal.aborted || id === previous.ownerSessionId) return;
 
 		// Session id can change on new/switch/fork; a new logical session is a
 		// new presence-proof scope (docs/design.md "Grant lifecycle"), so mint a
@@ -426,8 +445,7 @@ export default function secretsdOmpExtension(pi: ExtensionAPI) {
 		try {
 			next = {
 				...previous,
-				ownerSessionId: id,
-				state: issueTokenFile(previous.runtimeDir, id),
+				...issueAnchorIdentity(previous.runtimeDir, id),
 				registered: false,
 				registration: null,
 				// A fresh controller: `next` is a new presence-proof scope, so it
@@ -445,9 +463,9 @@ export default function secretsdOmpExtension(pi: ExtensionAPI) {
 		removeTokenFile(previous.state);
 		if (previous.registered) {
 			try {
-				await previous.broker.unregister(previous.ownerSessionId);
+				await previous.broker.unregister(previous.registrationName);
 			} catch {
-				// Best-effort: daemon reaps dead pids on its own.
+				// Best effort when the daemon is unreachable.
 			}
 		}
 		try {
@@ -489,17 +507,21 @@ export default function secretsdOmpExtension(pi: ExtensionAPI) {
 		// sibling subagent still running. Only the owner tears it down.
 		if (!isOwner) return;
 		const anchor = getAnchor();
-		if (!anchor) return;
+		if (!anchor || anchor.abort.signal.aborted) return;
 		// Fence BEFORE unregistering/removing the token file: any
 		// `secrets_request` still in flight must fail loudly rather than
 		// resurrect the anchor via `reregister` after teardown starts.
 		anchor.abort.abort();
 		try {
-			if (anchor.registered) await anchor.broker.unregister(anchor.ownerSessionId);
-		} catch {
-			// Best-effort: daemon reaps dead pids on its own.
-		} finally {
 			removeTokenFile(anchor.state);
+		} finally {
+			// Keep the aborted anchor visible until the deadline so subagents
+			// can't claim a replacement while this process is shutting down.
+			if (anchor.registered) {
+				await anchor.broker
+					.unregister(anchor.registrationName, AbortSignal.timeout(SHUTDOWN_TIMEOUT_MS))
+					.catch(() => {});
+			}
 			setAnchor(undefined);
 		}
 	});
@@ -564,7 +586,7 @@ export default function secretsdOmpExtension(pi: ExtensionAPI) {
 				}
 				const outcome = await requestSecret(anchor.broker, {
 					state: anchor.state,
-					sessionID: anchor.ownerSessionId,
+					sessionID: anchor.registrationName,
 					pid: process.pid,
 					key: params.key,
 					signal: AbortSignal.any(

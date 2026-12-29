@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { basename, join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { z } from "zod";
 import { PROTOCOL_VERSION } from "../../opencode/plugins/secretsd.ts";
@@ -10,6 +10,7 @@ import secretsdOmpExtension, {
 	getAnchor,
 	humanTierGate,
 	setAnchor,
+	type SharedAnchor,
 } from "./secretsd.ts";
 
 // allow: SIZE_OK -- every process-shared-anchor scenario belongs in one file,
@@ -91,22 +92,25 @@ function defaultRespond(line: string): string {
 	return "OK\n";
 }
 
-function fakeBroker(socketPath: string, respond: (line: string) => string = defaultRespond) {
+function fakeBroker(
+	socketPath: string,
+	respond: (line: string, reply: (response: string) => void) => string | void = defaultRespond,
+) {
 	const received: string[] = [];
-	let buffered = "";
-	const server = Bun.listen({
+	const server = Bun.listen<string>({
 		unix: socketPath,
 		socket: {
+			open(socket) {
+				socket.data = "";
+			},
 			data(socket, data) {
-				buffered += new TextDecoder().decode(data);
-				for (;;) {
-					const newline = buffered.indexOf("\n");
-					if (newline < 0) return;
-					const line = buffered.slice(0, newline);
-					buffered = buffered.slice(newline + 1);
-					received.push(line);
-					socket.write(respond(line));
-				}
+				socket.data += new TextDecoder().decode(data);
+				const newline = socket.data.indexOf("\n");
+				if (newline < 0) return;
+				const line = socket.data.slice(0, newline);
+				received.push(line);
+				const response = respond(line, (reply) => socket.write(reply));
+				if (response !== undefined) socket.write(response);
 			},
 		},
 	});
@@ -115,71 +119,59 @@ function fakeBroker(socketPath: string, respond: (line: string) => string = defa
 	return broker;
 }
 
-/// A broker that answers HELLO/REGISTER/UNREGISTER normally but never
-/// answers REQUEST -- it just records the frame and leaves the connection
-/// open, simulating a broker mid-decision so a test can assert what happens
-/// to a `secrets_request` still in flight when its owning session tears down.
 function pendingRequestBroker(socketPath: string) {
-	const received: string[] = [];
-	let buffered = "";
-	const server = Bun.listen({
-		unix: socketPath,
-		socket: {
-			data(socket, data) {
-				buffered += new TextDecoder().decode(data);
-				for (;;) {
-					const newline = buffered.indexOf("\n");
-					if (newline < 0) return;
-					const line = buffered.slice(0, newline);
-					buffered = buffered.slice(newline + 1);
-					received.push(line);
-					if (line === HELLO) socket.write(HANDSHAKE);
-					else if (line.startsWith("REQUEST\t")) continue; // hold: never respond
-					else socket.write("OK\n");
-				}
-			},
-		},
+	return fakeBroker(socketPath, (line) => {
+		if (!line.startsWith("REQUEST\t")) return defaultRespond(line);
 	});
-	const broker = { received, stop: () => server.stop(true) };
-	brokers.push(broker);
-	return broker;
 }
 
-/// A broker that answers HELLO immediately but holds every REGISTER frame's
-/// socket open without responding, until `release()` writes "OK\n" to each
-/// one -- for asserting what happens when a REGISTER is still in flight when
-/// the anchor that sent it gets retired out from under it.
 function delayedRegisterBroker(socketPath: string) {
-	const received: string[] = [];
-	const held: Array<{ write: (data: string) => void }> = [];
-	let buffered = "";
-	const server = Bun.listen({
-		unix: socketPath,
-		socket: {
-			data(socket, data) {
-				buffered += new TextDecoder().decode(data);
-				for (;;) {
-					const newline = buffered.indexOf("\n");
-					if (newline < 0) return;
-					const line = buffered.slice(0, newline);
-					buffered = buffered.slice(newline + 1);
-					received.push(line);
-					if (line === HELLO) socket.write(HANDSHAKE);
-					else if (line.startsWith("REGISTER\t")) held.push(socket);
-					else socket.write("OK\n");
-				}
-			},
-		},
+	const held: Array<() => void> = [];
+	const broker = fakeBroker(socketPath, (line, reply) => {
+		if (!line.startsWith("REGISTER\t")) return defaultRespond(line);
+		held.push(() => reply("OK\n"));
 	});
-	const broker = {
-		received,
+	return {
+		...broker,
 		release: () => {
-			for (const socket of held.splice(0)) socket.write("OK\n");
+			for (const release of held.splice(0)) release();
 		},
-		stop: () => server.stop(true),
 	};
-	brokers.push(broker);
-	return broker;
+}
+
+// All connections come from the same PID. Model the daemon's exact-name
+// replacement and removal, then report whether REQUEST passed the token check.
+function fakeRegistry() {
+	const registrations = new Map<string, string>();
+	let instance = 1;
+	return {
+		restart() {
+			registrations.clear();
+			instance++;
+		},
+		respond(line: string): string {
+			if (line === HELLO) return `OK\tversion=${PROTOCOL_VERSION} instance=registry-${instance}\n`;
+			const [op, ...fields] = line.split("\t");
+			const { session, token } = Object.fromEntries(fields.map((field) => field.split("=")));
+			switch (op) {
+				case "REGISTER":
+					if (registrations.get(session) !== token && [...registrations.values()].includes(token)) {
+						return "ERR\tBAD_REQUEST\ttoken already bound to another session\n";
+					}
+					registrations.set(session, token);
+					return "OK\n";
+				case "UNREGISTER":
+					registrations.delete(session);
+					return "OK\n";
+				case "REQUEST":
+					return [...registrations.values()].includes(token)
+						? "ERR\tNOT_HUMAN_KEY\tfixture is agent tier\n"
+						: "ERR\tUNKNOWN_TOKEN\tunknown session token\n";
+				default:
+					return "ERR\tUNKNOWN_OP\tunexpected fixture command\n";
+			}
+		},
+	};
 }
 
 function redactFrames(frames: readonly string[]): string[] {
@@ -231,12 +223,200 @@ async function mountSession(sessionID: string): Promise<{
 	return { handlers, tools, notifications };
 }
 
+function currentAnchor(): SharedAnchor {
+	const anchor = getAnchor();
+	if (!anchor) throw new Error("expected a mounted session anchor");
+	return anchor;
+}
+
+function switchSession(handlers: Record<string, FakeHandler>, sessionID: string): unknown {
+	return handlers.session_switch(undefined, { sessionManager: { getSessionId: () => sessionID } });
+}
+
+async function tokenStatus({ broker, state }: SharedAnchor): Promise<string> {
+	// Go through the same wire client a request uses, without the tool's
+	// UNKNOWN_TOKEN recovery, which would hide a lost registration.
+	const reply = await broker.request("AGENT_FIXTURE", state, AbortSignal.timeout(2_000));
+	return reply.split("\t")[1];
+}
+
+test("T4a delayed retirement of A leaves the replacement A registered", async () => {
+	const { socketPath } = setup();
+	const registry = fakeRegistry();
+	const held = Promise.withResolvers<() => void>();
+	let holdRetirement = true;
+	fakeBroker(socketPath, (line) => {
+		if (holdRetirement && line.startsWith("UNREGISTER\t")) {
+			holdRetirement = false;
+			held.resolve(() => {
+				registry.respond(line);
+			});
+			return;
+		}
+		return registry.respond(line);
+	});
+
+	const owner = await mountSession("session-a");
+	const original = currentAnchor();
+	const goingToB = switchSession(owner.handlers, "session-b");
+	const deliverRetirement = await held.promise;
+	// The first switch can finish once the client times out. The broker
+	// receives the delayed command only after the second switch finishes.
+	await goingToB;
+	await switchSession(owner.handlers, "session-a");
+	const replacement = currentAnchor();
+	expect(replacement.registered).toBe(true);
+	expect(await tokenStatus(replacement)).toBe("NOT_HUMAN_KEY");
+
+	deliverRetirement();
+
+	expect(await tokenStatus(original)).toBe("UNKNOWN_TOKEN");
+	expect(await tokenStatus(replacement)).toBe("NOT_HUMAN_KEY");
+});
+
+test("T4b delayed background REGISTER reply leaves the replacement A registered", async () => {
+	const { socketPath } = setup();
+	const registry = fakeRegistry();
+	const held = Promise.withResolvers<() => void>();
+	let holdRegistrationReply = false;
+	fakeBroker(socketPath, (line, reply) => {
+		const response = registry.respond(line);
+		if (holdRegistrationReply && line.startsWith("REGISTER\t")) {
+			holdRegistrationReply = false;
+			held.resolve(() => reply(response));
+			return;
+		}
+		return response;
+	});
+
+	const owner = await mountSession("session-a");
+	const original = currentAnchor();
+	registry.restart();
+	holdRegistrationReply = true;
+	await owner.handlers.user_bash({ type: "user_bash", command: "true" }, undefined);
+	const sendRegistrationReply = await held.promise;
+	const registration = original.registration;
+	if (!registration) throw new Error("expected the background REGISTER to be pending");
+	await switchSession(owner.handlers, "session-b");
+	await switchSession(owner.handlers, "session-a");
+	const replacement = currentAnchor();
+	expect(replacement.registered).toBe(true);
+	expect(await tokenStatus(replacement)).toBe("NOT_HUMAN_KEY");
+
+	sendRegistrationReply();
+
+	await expect(registration).rejects.toThrow("secretsd session ended during the request");
+	expect(await tokenStatus(original)).toBe("UNKNOWN_TOKEN");
+	expect(await tokenStatus(replacement)).toBe("NOT_HUMAN_KEY");
+});
+
+test("T2 owners of the same session ID keep separate files and registrations", async () => {
+	const { socketPath } = setup();
+	const registry = fakeRegistry();
+	const broker = fakeBroker(socketPath, registry.respond);
+	await mountSession("shared-session");
+	const first = currentAnchor();
+	setAnchor(undefined); // Simulate the second process starting with its own global state.
+	const second = await mountSession("shared-session");
+	const replacement = currentAnchor();
+	const registerNames = broker.received
+		.filter((line) => line.startsWith("REGISTER\t"))
+		.map((line) => line.split("\t").find((field) => field.startsWith("session=")));
+	expect(registerNames).toHaveLength(2);
+	expect(await tokenStatus(replacement)).toBe("NOT_HUMAN_KEY");
+
+	await second.handlers.session_shutdown(undefined, undefined);
+
+	expect({
+		distinctFiles: first.state.tokenFile !== replacement.state.tokenFile,
+		distinctNames: registerNames[0] !== registerNames[1],
+		firstFileIntact:
+			existsSync(first.state.tokenFile) && readFileSync(first.state.tokenFile, "utf8") === first.state.token,
+		firstRegistration: await tokenStatus(first),
+		secondFileExists: existsSync(replacement.state.tokenFile),
+		secondRegistration: await tokenStatus(replacement),
+	}).toEqual({
+		distinctFiles: true,
+		distinctNames: true,
+		firstFileIntact: true,
+		firstRegistration: "NOT_HUMAN_KEY",
+		secondFileExists: false,
+		secondRegistration: "UNKNOWN_TOKEN",
+	});
+});
+
+test("a session ID at the 128-character limit still registers, cut to fit the suffix", async () => {
+	const { socketPath } = setup();
+	const registry = fakeRegistry();
+	const broker = fakeBroker(socketPath, registry.respond);
+	// v3.8.14 registered any ID `SESSION_ID_PATTERN` admits; the suffix must not turn one away.
+	const id = `a${"0123456789".repeat(13)}`.slice(0, 128);
+	await mountSession(id);
+	const anchor = currentAnchor();
+	const name = broker.received
+		.find((line) => line.startsWith("REGISTER\t"))
+		?.split("\t")
+		.find((field) => field.startsWith("session="))
+		?.slice("session=".length);
+	expect({
+		length: name?.length,
+		keepsPrefix: name?.startsWith(id.slice(0, 111)),
+		suffix: /_[0-9a-f]{16}$/.test(name ?? ""),
+		status: await tokenStatus(anchor),
+	}).toEqual({ length: 128, keepsPrefix: true, suffix: true, status: "NOT_HUMAN_KEY" });
+});
+
+test.each([
+	["T5a", "handshake"],
+	["T5b", "UNREGISTER reply"],
+])("%s shutdown removes the token file while the broker withholds the %s", async (_test, phase) => {
+	const { runtimeDir, socketPath } = setup();
+	const stalled = Promise.withResolvers<void>();
+	let stall = false;
+	fakeBroker(socketPath, (line) => {
+		if (stall && (phase === "handshake" ? line === HELLO : line.startsWith("UNREGISTER\t"))) {
+			stalled.resolve();
+			return;
+		}
+		return defaultRespond(line);
+	});
+	const owner = await mountSession("root-session");
+	const subagent = await mountSession("subagent-session");
+	const anchor = currentAnchor();
+	expect(anchor.registered).toBe(true);
+	expect(existsSync(anchor.state.tokenFile)).toBe(true);
+
+	stall = true;
+	const start = performance.now();
+	const shutdown = Promise.resolve(owner.handlers.session_shutdown(undefined, undefined)).then(
+		() => performance.now() - start,
+	);
+	await stalled.promise;
+	const fileExistsWhileStalled = existsSync(anchor.state.tokenFile);
+	await subagent.handlers.user_bash({ type: "user_bash", command: "true" }, undefined);
+	const fileExistsAfterShellHook = existsSync(anchor.state.tokenFile);
+	const request = await subagent.tools.secrets_request.execute("call", { key: "AGENT_FIXTURE" }, undefined);
+	const elapsed = await shutdown;
+
+	expect(fileExistsWhileStalled).toBe(false);
+	expect(fileExistsAfterShellHook).toBe(false);
+	expect(request.isError).toBe(true);
+	expect(readdirSync(join(runtimeDir, "secretsd"))).toEqual([]);
+	expect(elapsed).toBeLessThan(2_000); // omp's total session_shutdown handler budget.
+});
+
 test("two in-process instances share one registration and one token file", async () => {
 	const { runtimeDir } = setup();
 	const broker = fakeBroker(process.env.SECRETSD_SOCK as string);
 
 	await mountSession("root-session");
 	const subagent = await mountSession("subagent-session");
+	const { ownerSessionId, registrationName, state } = currentAnchor();
+	const tokenDir = join(runtimeDir, "secretsd");
+	expect(ownerSessionId).toBe("root-session");
+	expect(registrationName).toMatch(/^root-session_[a-f0-9]{16}$/);
+	expect(state.tokenFile).toBe(join(tokenDir, `${registrationName}.token`));
+	expect(readdirSync(tokenDir)).toEqual([`${registrationName}.token`]);
 
 	// Exactly one REGISTER reached the broker, even though two sessions
 	// (root + subagent) each ran their own session_start. The trailing HELLO
@@ -244,27 +424,20 @@ test("two in-process instances share one registration and one token file", async
 	// believed registered and probing the daemon before trusting that belief.
 	expect(redactFrames(broker.received)).toEqual([
 		HELLO,
-		`REGISTER\ttoken=<TOKEN>\tsession=root-session\tpid=${process.pid}`,
+		`REGISTER\ttoken=<TOKEN>\tsession=${registrationName}\tpid=${process.pid}`,
 		HELLO,
 	]);
-
-	// The anchor still names the root session; the subagent never displaced it
-	// and never minted its own token file.
-	const anchor = getAnchor();
-	expect(anchor?.ownerSessionId).toBe("root-session");
-	expect(existsSync(join(runtimeDir, "secretsd", "root-session.token"))).toBe(true);
-	expect(existsSync(join(runtimeDir, "secretsd", "subagent-session.token"))).toBe(false);
 
 	// Both instances registered the same side-effect-only hook. Whichever
 	// instance's shell is about to spawn, it must repair the ANCHOR's (root's)
 	// token file and never mint a per-instance one.
-	rmSync(join(runtimeDir, "secretsd", "root-session.token"));
+	rmSync(state.tokenFile);
 	await subagent.handlers.tool_call(
 		{ type: "tool_call", toolCallId: "call-1", toolName: "bash", input: { command: "true" } },
 		undefined,
 	);
-	expect(existsSync(join(runtimeDir, "secretsd", "root-session.token"))).toBe(true);
-	expect(existsSync(join(runtimeDir, "secretsd", "subagent-session.token"))).toBe(false);
+	expect(readdirSync(tokenDir)).toEqual([`${registrationName}.token`]);
+	expect(readFileSync(state.tokenFile, "utf8") === state.token).toBe(true);
 });
 
 test("secretsd registers no bash tool and leaves the call it observes untouched", async () => {
@@ -305,12 +478,12 @@ test("secretsd registers no bash tool and leaves the call it observes untouched"
 });
 
 test("only the owner's session_shutdown unregisters and removes the token file", async () => {
-	const { runtimeDir } = setup();
+	setup();
 	const broker = fakeBroker(process.env.SECRETSD_SOCK as string);
 
 	const owner = await mountSession("root-session");
 	const subagent = await mountSession("subagent-session");
-	const tokenPath = join(runtimeDir, "secretsd", "root-session.token");
+	const { registrationName, state: { tokenFile } } = currentAnchor();
 
 	await subagent.handlers.session_shutdown(undefined, undefined);
 
@@ -319,22 +492,22 @@ test("only the owner's session_shutdown unregisters and removes the token file",
 	// before it is the subagent's own ensureRegistered probe.
 	expect(redactFrames(broker.received)).toEqual([
 		HELLO,
-		`REGISTER\ttoken=<TOKEN>\tsession=root-session\tpid=${process.pid}`,
+		`REGISTER\ttoken=<TOKEN>\tsession=${registrationName}\tpid=${process.pid}`,
 		HELLO,
 	]);
-	expect(existsSync(tokenPath)).toBe(true);
+	expect(existsSync(tokenFile)).toBe(true);
 	expect(getAnchor()).toBeDefined();
 
 	await owner.handlers.session_shutdown(undefined, undefined);
 
 	expect(redactFrames(broker.received)).toEqual([
 		HELLO,
-		`REGISTER\ttoken=<TOKEN>\tsession=root-session\tpid=${process.pid}`,
+		`REGISTER\ttoken=<TOKEN>\tsession=${registrationName}\tpid=${process.pid}`,
 		HELLO,
 		HELLO,
-		"UNREGISTER\tsession=root-session",
+		`UNREGISTER\tsession=${registrationName}`,
 	]);
-	expect(existsSync(tokenPath)).toBe(false);
+	expect(existsSync(tokenFile)).toBe(false);
 	expect(getAnchor()).toBeUndefined();
 });
 
@@ -359,12 +532,12 @@ test("secrets_request from a non-owner instance sends the anchor session's token
 });
 
 test("owner session_info_changed re-registers with a fresh token; a non-owner's is a no-op", async () => {
-	const { runtimeDir } = setup();
+	setup();
 	const broker = fakeBroker(process.env.SECRETSD_SOCK as string);
 
 	const owner = await mountSession("root-session");
 	const subagent = await mountSession("subagent-session");
-	const originalToken = getAnchor()?.state.token;
+	const original = currentAnchor();
 
 	// Non-owner: its own session id changing must never re-key the shared
 	// anchor -- only the owner may retire and replace the tree's identity.
@@ -372,7 +545,7 @@ test("owner session_info_changed re-registers with a fresh token; a non-owner's 
 		sessionManager: { getSessionId: () => "subagent-session-renamed" },
 	});
 	expect(getAnchor()?.ownerSessionId).toBe("root-session");
-	expect(getAnchor()?.state.token).toBe(originalToken);
+	expect(getAnchor()?.state.token).toBe(original.state.token);
 
 	// Owner: a /new-style id change is a new presence-proof scope -- mint a
 	// fresh token, retire the old registration, and register the new one. The
@@ -381,27 +554,27 @@ test("owner session_info_changed re-registers with a fresh token; a non-owner's 
 		sessionManager: { getSessionId: () => "root-session-2" },
 	});
 
-	const anchor = getAnchor();
-	expect(anchor?.ownerSessionId).toBe("root-session-2");
-	expect(anchor?.registered).toBe(true);
-	expect(anchor?.state.token).not.toBe(originalToken);
-	expect(existsSync(join(runtimeDir, "secretsd", "root-session.token"))).toBe(false);
-	expect(existsSync(join(runtimeDir, "secretsd", "root-session-2.token"))).toBe(true);
+	const anchor = currentAnchor();
+	expect(anchor.ownerSessionId).toBe("root-session-2");
+	expect(anchor.registered).toBe(true);
+	expect(anchor.state.token).not.toBe(original.state.token);
+	expect(existsSync(original.state.tokenFile)).toBe(false);
+	expect(existsSync(anchor.state.tokenFile)).toBe(true);
 
 	const registerFrames = redactFrames(broker.received.filter((line) => line.startsWith("REGISTER\t")));
 	expect(registerFrames).toEqual([
-		`REGISTER\ttoken=<TOKEN>\tsession=root-session\tpid=${process.pid}`,
-		`REGISTER\ttoken=<TOKEN>\tsession=root-session-2\tpid=${process.pid}`,
+		`REGISTER\ttoken=<TOKEN>\tsession=${original.registrationName}\tpid=${process.pid}`,
+		`REGISTER\ttoken=<TOKEN>\tsession=${anchor.registrationName}\tpid=${process.pid}`,
 	]);
-	expect(broker.received).toContain("UNREGISTER\tsession=root-session");
+	expect(broker.received).toContain(`UNREGISTER\tsession=${original.registrationName}`);
 });
 
 test("omp's own re-key event re-keys too, though the pinned types never declare it", async () => {
-	const { runtimeDir } = setup();
+	setup();
 	fakeBroker(process.env.SECRETSD_SOCK as string);
 
 	const owner = await mountSession("root-session");
-	const originalToken = getAnchor()?.state.token;
+	const original = currentAnchor();
 
 	// omp's fork emits `session_switch` and contains no
 	// `session_info_changed`, so while that upstream name was the only one
@@ -414,21 +587,21 @@ test("omp's own re-key event re-keys too, though the pinned types never declare 
 		sessionManager: { getSessionId: () => "root-session-2" },
 	});
 
-	const anchor = getAnchor();
-	expect(anchor?.ownerSessionId).toBe("root-session-2");
-	expect(anchor?.state.token).not.toBe(originalToken);
-	expect(existsSync(join(runtimeDir, "secretsd", "root-session.token"))).toBe(false);
-	expect(existsSync(join(runtimeDir, "secretsd", "root-session-2.token"))).toBe(true);
+	const anchor = currentAnchor();
+	expect(anchor.ownerSessionId).toBe("root-session-2");
+	expect(anchor.state.token).not.toBe(original.state.token);
+	expect(existsSync(original.state.tokenFile)).toBe(false);
+	expect(existsSync(anchor.state.tokenFile)).toBe(true);
 	// The process-env mirror follows the re-key; that is how the next shell
 	// omp spawns gets the new path rather than the retired one.
-	expect(process.env.SECRETSD_SESSION_TOKEN_FILE).toBe(anchor?.state.tokenFile);
+	expect(process.env.SECRETSD_SESSION_TOKEN_FILE).toBe(anchor.state.tokenFile);
 
 	// A host emitting more than one of these names re-keys once: the second
 	// finds the id already current and returns before minting anything.
 	await owner.handlers.session_info_changed(undefined, {
 		sessionManager: { getSessionId: () => "root-session-2" },
 	});
-	expect(getAnchor()?.state.token).toBe(anchor?.state.token);
+	expect(getAnchor()?.state.token).toBe(anchor.state.token);
 });
 
 test("a restarted daemon re-registers the same token on the next request", async () => {
@@ -445,8 +618,7 @@ test("a restarted daemon re-registers the same token on the next request", async
 	});
 
 	const owner = await mountSession("root-session");
-	const token = getAnchor()?.state.token;
-	expect(token).toBeTruthy();
+	const { registrationName, state: { token } } = currentAnchor();
 
 	instance = "instance-two";
 	const result = await owner.tools.secrets_request.execute(
@@ -462,8 +634,8 @@ test("a restarted daemon re-registers the same token on the next request", async
 	// the skill's "run the command once more" promise depends on this.
 	const registerFrames = broker.received.filter((line) => line.startsWith("REGISTER\t"));
 	expect(registerFrames).toEqual([
-		`REGISTER\ttoken=${token}\tsession=root-session\tpid=${process.pid}`,
-		`REGISTER\ttoken=${token}\tsession=root-session\tpid=${process.pid}`,
+		`REGISTER\ttoken=${token}\tsession=${registrationName}\tpid=${process.pid}`,
+		`REGISTER\ttoken=${token}\tsession=${registrationName}\tpid=${process.pid}`,
 	]);
 });
 
@@ -496,6 +668,7 @@ test("secrets_request lazily reclaims a missing anchor under the invoking instan
 	const broker = fakeBroker(process.env.SECRETSD_SOCK as string);
 
 	const owner = await mountSession("root-session");
+	const original = currentAnchor();
 	// A missing anchor here stands in for a prior claim that failed or was
 	// torn down -- `owner`'s closure still believes it is the owner, but the
 	// process-shared anchor itself is gone.
@@ -508,11 +681,13 @@ test("secrets_request lazily reclaims a missing anchor under the invoking instan
 	);
 
 	expect(result.isError).toBe(false);
-	expect(getAnchor()?.ownerSessionId).toBe("root-session");
+	const replacement = currentAnchor();
+	expect(replacement.ownerSessionId).toBe("root-session");
+	expect(replacement.registrationName).not.toBe(original.registrationName);
 	const registerFrames = redactFrames(broker.received.filter((line) => line.startsWith("REGISTER\t")));
 	expect(registerFrames).toEqual([
-		`REGISTER\ttoken=<TOKEN>\tsession=root-session\tpid=${process.pid}`,
-		`REGISTER\ttoken=<TOKEN>\tsession=root-session\tpid=${process.pid}`,
+		`REGISTER\ttoken=<TOKEN>\tsession=${original.registrationName}\tpid=${process.pid}`,
+		`REGISTER\ttoken=<TOKEN>\tsession=${replacement.registrationName}\tpid=${process.pid}`,
 	]);
 });
 
@@ -534,7 +709,7 @@ test("a REGISTER that resolves after owner teardown gets a compensating UNREGIST
 	// Let the REGISTER frame actually reach the (held) broker before tearing
 	// the session down mid-registration.
 	await eventually(() => broker.received.some((line) => line.startsWith("REGISTER\t")));
-	const anchorDuringRegistration = getAnchor();
+	const anchorDuringRegistration = currentAnchor();
 	await handlers.session_shutdown(undefined, undefined);
 	expect(getAnchor()).toBeUndefined();
 
@@ -545,9 +720,11 @@ test("a REGISTER that resolves after owner teardown gets a compensating UNREGIST
 	// The daemon believes it registered this token; nobody here does. The
 	// compensating UNREGISTER tells it so, and `registered` is never flipped
 	// true for an anchor that no longer exists.
-	expect(anchorDuringRegistration?.registered).toBe(false);
+	expect(anchorDuringRegistration.registered).toBe(false);
 	expect(broker.received.filter((line) => line.startsWith("REGISTER\t"))).toHaveLength(1);
-	expect(broker.received.filter((line) => line.startsWith("UNREGISTER\t"))).toHaveLength(1);
+	expect(broker.received.filter((line) => line.startsWith("UNREGISTER\t"))).toEqual([
+		`UNREGISTER\tsession=${anchorDuringRegistration.registrationName}`,
+	]);
 });
 
 test("resources_discover advertises the package's real skills directory", async () => {
@@ -577,8 +754,9 @@ test("the process environment mirrors the anchor's token file across claim, re-k
 	await owner.handlers.session_info_changed(undefined, {
 		sessionManager: { getSessionId: () => "root-session-2" },
 	});
-	expect(process.env.SECRETSD_SESSION_TOKEN_FILE).toBe(getAnchor()?.state.tokenFile as string);
-	expect(process.env.SECRETSD_SESSION_TOKEN_FILE).toContain("root-session-2.token");
+	const tokenFile = currentAnchor().state.tokenFile;
+	expect(process.env.SECRETSD_SESSION_TOKEN_FILE).toBe(tokenFile);
+	expect(basename(tokenFile)).toMatch(/^root-session-2_[a-f0-9]{16}\.token$/);
 
 	// Teardown: the owner's shutdown retires the identity; a stale path left
 	// in the environment would leak into children spawned after shutdown.

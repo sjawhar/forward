@@ -329,13 +329,18 @@ caller whose name in `/proc/<pid>/stat` is exactly `omp`.
   and every in-process subagent this extension loads into inherits the same
   anchor rather than minting its own, per "the token-file path is inherited by
   everything the session spawns" above. journald attribution is therefore
-  tree-granular for omp, not session-granular. The accepted residual: a
-  hypothetical multi-root omp process (ACP mode, or an SDK embedding several
-  top-level sessions in one process) would share that one scope across roots
-  that have no reason to trust each other. Accepted because the deployed use
-  is the single-root CLI/TUI, and any in-process code sharing that process is
-  inside the same trust domain anyway — the same reasoning that makes the
-  sibling-session bullet's "same-UID residual" acceptable.
+  tree-granular for omp, not session-granular. Each anchor registers as
+  `<sessionID>_<16 random lowercase hex digits>` (the session ID cut to fit the
+  128-character limit) and writes its token to `<runtime>/secretsd/<registration
+  name>.token`, so two omp processes that open the same session get separate
+  files and registrations, and an `UNREGISTER` can only remove the registration
+  that anchor made. The accepted residual: a hypothetical multi-root omp
+  process (ACP mode, or an SDK embedding several top-level sessions in one
+  process) would share that one scope across roots that have no reason to trust
+  each other. Accepted because the deployed use is the single-root CLI/TUI, and
+  any in-process code sharing that process is inside the same trust domain
+  anyway — the same reasoning that makes the sibling-session bullet's
+  "same-UID residual" acceptable.
 - **Tokenless requests** (the human at an interactive shell): keyed on
   `(tty, boot-id)` as the grant scope; same touch flow; revoked when the tty
   vanishes. They are rejected outright from PTYs registered as agent-session
@@ -402,10 +407,18 @@ request → pending → decrypting → granted ──(session end | lock | its o
   (wipe all + revoke all), and each grant's own backstop -- 12h by default,
   or up to the `SECRETSD_MAX_REQUESTED_GRANT_SECS` ceiling (24h by default)
   for a grant created by an explicit `--ttl` request.
-- Grants are never persisted. Reopening the same on-disk session re-registers
-  the persisted token but starts with zero grants — the first human-tier
-  request goes through a fresh blink-and-touch. One touch to resume is
-  deliberate: a new process is a new presence proof.
+- Grants are never persisted. Reopening the same on-disk OpenCode session
+  re-registers the persisted token but starts with zero grants — the first
+  human-tier request goes through a fresh blink-and-touch. One touch to resume
+  is deliberate: a new process is a new presence proof. omp goes further: opening
+  a saved session or changing the owner's session ID mints a fresh token and
+  registration, and each retirement, including the cleanup after a delayed
+  `REGISTER` reply, names only the registration it made.
+- On omp owner shutdown, the extension aborts requests and removes the token
+  file before contacting the broker. A single one-second deadline covers the
+  handshake and `UNREGISTER`. A stalled broker can leave the old registration
+  live after shutdown. The next process image starts with the old token file
+  already removed.
 - Plaintext lifetime = union of active grants for that key; zeroized when
   the last grant dies.
 
