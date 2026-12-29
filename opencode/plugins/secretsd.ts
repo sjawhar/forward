@@ -183,7 +183,8 @@ function tokenDirectory(runtimeDir: string): string {
   return join(runtimeDir, "secretsd");
 }
 
-function tokenFile(runtimeDir: string, sessionID: string): string {
+/// Where `issueTokenFile` writes the token for `sessionID`, without writing it.
+export function tokenFile(runtimeDir: string, sessionID: string): string {
   validateSessionID(sessionID);
   return join(tokenDirectory(runtimeDir), `${sessionID}.token`);
 }
