@@ -213,12 +213,20 @@ creates `<runtime>` itself — a missing `/run/user/<uid>` means there is no
 systemd user session, so writing tokens there would report a success the daemon
 cannot see.
 
-The omp extension (`omp/extensions/secretsd.ts`) anchors one token for the root
-session and all its in-process subagents. Each anchor registers as
-`<sessionID>_<16 random lowercase hex digits>` and writes its token to
-`<runtime>/secretsd/<registration name>.token`. Changing the root session ID
-mints a new anchor. On owner shutdown, the extension aborts requests and removes
-the token file before attempting to unregister under a single one-second deadline.
+The omp extension (`omp/extensions/secretsd.ts`) shares one token across the
+root session and its in-process subagents. Each anchor registers as the first
+111 characters of the session ID, an underscore, and 16 random lowercase hex
+digits. It writes the token to `<runtime>/secretsd/<registration name>.token`.
+Changing the root session ID mints a new anchor.
+
+After `REGISTER` succeeds, omp writes a `0600` record in the `0700` directory
+`<runtime>/secretsd-omp`. The filename identifies the process ID within its
+Linux PID namespace, its kernel start time, and the exact registration name.
+The record contains only the token file path. Shutdown aborts requests and
+removes the token file before attempting `UNREGISTER` under a single one-second
+deadline. Before registering, omp retries cleanup of its own earlier anchors
+and those of dead owners in the same PID namespace. A record stays until the
+token file is gone and the broker acknowledges `UNREGISTER`.
 
 The wire protocol is the contract between client and daemon: it carries a
 version in the handshake, and a mismatch must fail loudly rather than degrade.
