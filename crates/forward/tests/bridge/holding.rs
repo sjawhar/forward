@@ -3,9 +3,8 @@ use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 
-use socket2::{Domain, Protocol, Socket, Type};
-
 use forward::bridge::{Armed, HoldError, hold, serve_arming};
+use socket2::{Domain, Protocol, Socket, Type};
 
 use super::{assert_refused, read_reply, spawn_bridge, spawn_echo_upstream};
 
