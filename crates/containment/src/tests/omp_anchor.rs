@@ -7,7 +7,7 @@ use std::time::Duration;
 use super::SESSION;
 use super::omp_walk::{lookup, table};
 use crate::anchored::{AnchoredPeer, anchor_for_with, read_process};
-use crate::omp::{nearest_omp_from_with, omp_anchor_for_with, stat_process};
+use crate::omp::{NameKind, nearest_omp_from_with, omp_anchor_for_with, stat_process};
 
 const GRANT: &[&str] = &["forward", "browser", "grant"];
 const RPC: &[&str] = &["omp", "--model", "@default", "--mode", "rpc"];
@@ -160,8 +160,8 @@ fn spawn_shell(program: &Path, arg0: &str) -> Child {
 /// see it.
 fn omp_reads(child: &Child) -> (Option<bool>, Option<bool>) {
     (
-        stat_process(child.id()).map(|process| process.omp),
-        read_process(child.id()).map(|process| process.omp),
+        stat_process(child.id()).map(|process| process.name == NameKind::Omp),
+        read_process(child.id()).map(|process| process.name == NameKind::Omp),
     )
 }
 
@@ -211,3 +211,6 @@ fn argv_zero_omp_and_a_copy_named_xomp_are_not_omp() {
     );
     assert_eq!(other_reads, (Some(false), Some(false)), "a copy named xomp");
 }
+
+#[path = "omp_helper.rs"]
+mod omp_helper;

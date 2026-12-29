@@ -56,7 +56,9 @@ not probed from forward`.
 
 A Legion pane runs under `omp` without `--resume` and has no terminal. It does
 not need a session token for `forward browser grant`: the broker uses the
-caller's nearest omp process as the capability scope.
+caller's nearest omp process as the capability scope. A named service that
+omp's launch broker runs has no such omp: the walk stops at the broker, which
+serves more than one session, so run the grant from the session's own shell.
 
 Run `forward browser grant` from the pane's bash tool, not from omp's eval
 kernel. The eval kernel is itself an `omp` executable, a child process of the

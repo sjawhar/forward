@@ -51,7 +51,7 @@ pub(crate) fn run(action: BrowserCommand) -> anyhow::Result<()> {
     }
 }
 
-const NO_GRANT_SCOPE: &str = "forward: grant refused before any touch: no omp process runs above this command, and it has no session token and no terminal; run it from an omp session or an interactive terminal";
+const NO_GRANT_SCOPE: &str = "forward: grant refused before any touch: this command has no session token, no terminal, and no omp process above it (one of omp's helpers, such as its launch broker, ends the search: it serves more than one session); run it from an omp session's own shell or an interactive terminal";
 
 fn grant(ttl: &str, config: Option<PathBuf>) -> anyhow::Result<()> {
     let _ = crate::load_config(config)?;

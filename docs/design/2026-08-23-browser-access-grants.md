@@ -69,8 +69,13 @@ last part of the path given for the program file, cut to 15 bytes, so an
 ancestor is selected whatever its arguments say. A process named
 `omp (deleted)`, or any other name, is not omp. An omp whose binary was deleted
 while it runs still counts, because the kernel does not change its name.
-`omp --resume` supplies only the session label for reporting. If the walk finds
-no omp process, the CLI's immediate parent remains the anchor.
+`omp --resume` supplies only the session label for reporting. A name that begins
+`omp ` belongs to one of omp's own helper processes, which name themselves: the
+launch broker reads `omp daemon brok`, the LSP multiplexer `omp lsp mux`. The
+launch broker and the multiplexer serve more than one session, and the omp
+above each is whichever session started it, so the walk stops at a helper and
+finds no omp; the session label stops there too. If the walk finds no omp
+process, the CLI's immediate parent remains the anchor.
 
 The short-lived grant CLI is not the anchor: it exits immediately, so making it
 the boundary would refuse every later browser connection. The relay resolves
@@ -116,7 +121,8 @@ it sends a scope-less `AUTHORIZE`; the broker derives the scope from the
 caller's nearest omp process. Only `AUTHORIZE` accepts that omp scope. `GET`
 and `REQUEST` still require a token or terminal scope.
 
-When the command has no token, terminal, or omp ancestor, it exits before it
+When the command has no token, terminal, or omp ancestor (a helper such as the
+launch broker ends that search), it exits before it
 contacts either service or starts a touch ceremony. A failed hardware attempt
 returns the request to the queue while its request time to live remains. Each
 new attempt needs its own touch; denial, expiry, and `LOCK` end the request

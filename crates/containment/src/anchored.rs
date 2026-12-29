@@ -7,7 +7,7 @@
 //! time is what closes that: a recycled pid has a later start time and fails the
 //! comparison instead of inheriting authority.
 
-use crate::omp::omp_anchor_for_with;
+use crate::omp::{NameKind, omp_anchor_for_with};
 use crate::{MAX_ANCESTRY_HOPS, Step, walk};
 
 /// One process as attribution needs it.
@@ -21,11 +21,11 @@ pub struct Process {
     pub parent: u32,
     /// Kernel start time, which distinguishes a recycled pid.
     pub start: u64,
-    /// Whether the process is named `omp`: the name field of its
-    /// `/proc/<pid>/stat` is exactly `omp`, from the same `stat` read as
-    /// `parent` and `start`. A process can set its own name, so like argv
-    /// this is evidence, not proof.
-    pub omp: bool,
+    /// What the process's name says about omp: the name field of its
+    /// `/proc/<pid>/stat` read with `parent` and `start`, as
+    /// [`crate::omp::name_kind`] classifies it. A process can set its own
+    /// name, so like argv this is evidence, not proof.
+    pub name: NameKind,
 }
 
 /// A process instance authorized to use a grant: pid plus kernel start time.
@@ -145,8 +145,14 @@ pub fn session_label_with(
     let mut current = pid;
     for _ in 0..MAX_ANCESTRY_HOPS {
         let process = lookup(current)?;
+        // An omp helper, such as the launch broker, serves more than one
+        // session, and the omp above it is whichever session started it: a
+        // label read past one names another session.
+        if process.name == NameKind::OmpHelper {
+            return None;
+        }
         if let Some(session) = session_of(&process) {
-            return process.omp.then_some(session);
+            return (process.name == NameKind::Omp).then_some(session);
         }
         if process.parent <= 1 || process.parent == current {
             return None;
@@ -205,6 +211,6 @@ pub fn read_process(pid: u32) -> Option<Process> {
         argv,
         parent: stat.parent,
         start: stat.start,
-        omp: stat.omp,
+        name: stat.name,
     })
 }

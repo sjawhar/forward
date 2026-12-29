@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use crate::anchored::{AnchoredPeer, Process};
-use crate::omp::{OmpProcess, is_omp_name, nearest_omp_from_with, omp_anchor_for_with};
+use crate::omp::{OmpProcess, name_kind, nearest_omp_from_with, omp_anchor_for_with};
 
 #[derive(Clone)]
 pub(super) struct Entry {
@@ -35,7 +35,7 @@ fn process(entry: &Entry) -> Process {
         argv: entry.argv.iter().map(|part| (*part).to_owned()).collect(),
         parent: entry.parent,
         start: entry.start,
-        omp: is_omp_name(entry.name),
+        name: name_kind(entry.name),
     }
 }
 
@@ -125,7 +125,7 @@ fn omp_walk_reads_each_process_once_and_keeps_the_start_of_that_read() {
             } else {
                 start
             },
-            omp: is_omp_name(name),
+            name: name_kind(name),
         })
     };
 
@@ -167,8 +167,8 @@ fn omp_anchor_stat_lookup_reports_what_the_full_read_does() {
     let full = crate::anchored::read_process(pid).expect("full read");
 
     assert_eq!(
-        (stat.parent, stat.start, stat.omp),
-        (full.parent, full.start, full.omp)
+        (stat.parent, stat.start, stat.name),
+        (full.parent, full.start, full.name)
     );
     assert!(stat.argv.is_empty(), "the walk never reads argv");
     assert!(!full.argv.is_empty(), "the full read still carries argv");
