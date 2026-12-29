@@ -417,8 +417,12 @@ request → pending → decrypting → granted ──(session end | lock | its o
 - On omp owner shutdown, the extension aborts requests and removes the token
   file before contacting the broker. A single one-second deadline covers the
   handshake and `UNREGISTER`. A stalled broker can leave the old registration
-  live after shutdown. The next process image starts with the old token file
-  already removed.
+  live after shutdown, until the daemon restarts. The next process image starts
+  with the old token file already removed, and reopening the same session no
+  longer displaces that registration, because each anchor's name is its own.
+  It stays usable only by a process that read the token before shutdown and
+  descends from the same omp process: inside the same-UID residual above, and
+  no wider than a `/restart` into a different session already was.
 - Plaintext lifetime = union of active grants for that key; zeroized when
   the last grant dies.
 

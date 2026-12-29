@@ -405,6 +405,32 @@ test.each([
 	expect(elapsed).toBeLessThan(2_000); // omp's total session_shutdown handler budget.
 });
 
+test("T5c one shutdown deadline covers the handshake and UNREGISTER together", async () => {
+	const { socketPath } = setup();
+	let stall = false;
+	fakeBroker(socketPath, (line, reply) => {
+		if (!stall) return defaultRespond(line);
+		// A slow handshake that still fits the deadline, then an UNREGISTER that never answers:
+		// a deadline per phase would let shutdown run to about 1.8 s, past what one 1 s deadline allows.
+		if (line === HELLO) {
+			setTimeout(() => reply(HANDSHAKE), 800);
+			return;
+		}
+		if (line.startsWith("UNREGISTER\t")) return;
+		return defaultRespond(line);
+	});
+	const owner = await mountSession("root-session");
+	expect(currentAnchor().registered).toBe(true);
+
+	stall = true;
+	const start = performance.now();
+	await owner.handlers.session_shutdown(undefined, undefined);
+	const elapsed = performance.now() - start;
+
+	expect(elapsed).toBeGreaterThanOrEqual(950);
+	expect(elapsed).toBeLessThan(1_500);
+});
+
 test("two in-process instances share one registration and one token file", async () => {
 	const { runtimeDir } = setup();
 	const broker = fakeBroker(process.env.SECRETSD_SOCK as string);
