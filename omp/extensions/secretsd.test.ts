@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { createInterface } from "node:readline";
 import { Readable } from "node:stream";
@@ -381,104 +381,6 @@ test("T2 two real owners of the same session ID keep separate files and registra
 		secondFileExists: false,
 		secondRegistration: "UNKNOWN_TOKEN",
 	});
-});
-
-test("T6 a same-process restart retries retirement before registering the replacement", async () => {
-	const { runtimeDir, socketPath } = setup();
-	const registry = fakeRegistry();
-	let stallHandshake = false;
-	const broker = fakeBroker(socketPath, (line) => {
-		if (stallHandshake && line === HELLO) return;
-		return registry.respond(line);
-	});
-	const owner = await mountSession("shared-session");
-	const original = currentAnchor();
-	expect(await tokenStatus(original)).toBe("NOT_HUMAN_KEY");
-
-	stallHandshake = true;
-	await owner.handlers.session_shutdown(undefined, undefined);
-	stallHandshake = false;
-	expect(getAnchor()).toBeUndefined();
-	expect(existsSync(original.state.tokenFile)).toBe(false);
-	expect(await tokenStatus(original)).toBe("NOT_HUMAN_KEY");
-
-	const beforeRestart = broker.received.length;
-	await mountSession("shared-session");
-	const replacement = currentAnchor();
-	expect(await tokenStatus(original)).toBe("UNKNOWN_TOKEN");
-	expect(await tokenStatus(replacement)).toBe("NOT_HUMAN_KEY");
-	const commands = redactFrames(broker.received.slice(beforeRestart).filter((line) => /^(UN)?REGISTER\t/.test(line)));
-	expect(commands).toEqual([
-		`UNREGISTER\tsession=${original.registrationName}`,
-		`REGISTER\ttoken=<TOKEN>\tsession=${replacement.registrationName}\tpid=${process.pid}`,
-	]);
-	const recordDir = join(runtimeDir, "secretsd-omp");
-	const records = readdirSync(recordDir);
-	expect(records).toHaveLength(1);
-	expect(records[0]?.endsWith(`-${replacement.registrationName}.retire`)).toBe(true);
-	const recordFile = join(recordDir, records[0]);
-	expect(statSync(recordDir).mode & 0o777).toBe(0o700);
-	expect(statSync(recordFile).mode & 0o777).toBe(0o600);
-	expect(readFileSync(recordFile, "utf8") === replacement.state.tokenFile).toBe(true);
-});
-
-test("T7 registering after a killed owner retires its token file and registration", async () => {
-	const { socketPath } = setup();
-	const registry = fakeRegistry();
-	const broker = fakeBroker(socketPath, registry.respond);
-	const client = new BrokerClient(socketPath);
-	const dead = await spawnOwner();
-	expect(dead.registered).toBe(true);
-	expect(await tokenStatus({ broker: client, state: dead.state })).toBe("NOT_HUMAN_KEY");
-	dead.child.kill("SIGKILL");
-	await dead.child.exited;
-	expect(dead.child.signalCode).toBe("SIGKILL");
-	expect(existsSync(dead.state.tokenFile)).toBe(true);
-
-	const beforeRecovery = broker.received.length;
-	await mountSession("shared-session");
-	const replacement = currentAnchor();
-	expect(existsSync(dead.state.tokenFile)).toBe(false);
-	expect(await tokenStatus({ broker: client, state: dead.state })).toBe("UNKNOWN_TOKEN");
-	expect(await tokenStatus(replacement)).toBe("NOT_HUMAN_KEY");
-	const commands = redactFrames(broker.received.slice(beforeRecovery).filter((line) => /^(UN)?REGISTER\t/.test(line)));
-	expect(commands).toEqual([
-		`UNREGISTER\tsession=${dead.registrationName}`,
-		`REGISTER\ttoken=<TOKEN>\tsession=${replacement.registrationName}\tpid=${process.pid}`,
-	]);
-});
-
-test("T8 stalled recovery defers retirement until the next registration attempt", async () => {
-	const { socketPath } = setup();
-	const registry = fakeRegistry();
-	let stalledName: string | undefined;
-	const broker = fakeBroker(socketPath, (line) => {
-		if (line === `UNREGISTER\tsession=${stalledName}`) return;
-		return registry.respond(line);
-	});
-	const first = await mountSession("shared-session");
-	const original = currentAnchor();
-	stalledName = original.registrationName;
-	await first.handlers.session_shutdown(undefined, undefined);
-
-	const beforeRecovery = broker.received.length;
-	const started = performance.now();
-	const second = await mountSession("shared-session");
-	const elapsed = performance.now() - started;
-	const replacement = currentAnchor();
-	const commands = redactFrames(broker.received.slice(beforeRecovery).filter((line) => /^(UN)?REGISTER\t/.test(line)));
-	expect(commands).toEqual([
-		`UNREGISTER\tsession=${original.registrationName}`,
-		`REGISTER\ttoken=<TOKEN>\tsession=${replacement.registrationName}\tpid=${process.pid}`,
-	]);
-	expect(elapsed).toBeLessThan(1_500);
-	expect(await tokenStatus(original)).toBe("NOT_HUMAN_KEY");
-	expect(await tokenStatus(replacement)).toBe("NOT_HUMAN_KEY");
-
-	stalledName = undefined;
-	await switchSession(second.handlers, "other-session");
-	expect(await tokenStatus(original)).toBe("UNKNOWN_TOKEN");
-	expect(await tokenStatus(currentAnchor())).toBe("NOT_HUMAN_KEY");
 });
 
 test("a session ID at the 128-character limit still registers, cut to fit the suffix", async () => {

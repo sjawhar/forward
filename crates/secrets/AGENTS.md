@@ -219,14 +219,21 @@ root session and its in-process subagents. Each anchor registers as the first
 digits. It writes the token to `<runtime>/secretsd/<registration name>.token`.
 Changing the root session ID mints a new anchor.
 
-After `REGISTER` succeeds, omp writes a `0600` record in the `0700` directory
-`<runtime>/secretsd-omp`. The filename identifies the process ID within its
-Linux PID namespace, its kernel start time, and the exact registration name.
-The record contains only the token file path. Shutdown aborts requests and
-removes the token file before attempting `UNREGISTER` under a single one-second
-deadline. Before registering, omp retries cleanup of its own earlier anchors
-and those of dead owners in the same PID namespace. A record stays until the
-token file is gone and the broker acknowledges `UNREGISTER`.
+On owner shutdown, omp aborts in-flight requests and unlinks the token file
+before attempting `UNREGISTER` under a single one-second deadline.
+`/restart` replaces the image in the same PID, leaving the registered
+holder alive. If the broker does not reply within that second and never
+applies `UNREGISTER`, processes in that tree that read the old token
+before unlink can still use it until the daemon restarts, subject to grant
+expiry or revocation.
+
+Version 3.8.14 displaced the old registration when `/restart` registered
+under the same name. A late `UNREGISTER` could therefore remove the
+replacement. Per-anchor names prevent that late removal and end
+same-name displacement. The planned protocol version 5 ties registration
+to a live connection, which closes on exec or process death. A late
+command affects only its old connection. The daemon ends the registration
+without client-side retirement.
 
 The wire protocol is the contract between client and daemon: it carries a
 version in the handshake, and a mismatch must fail loudly rather than degrade.

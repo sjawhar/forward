@@ -401,22 +401,21 @@ request → pending → decrypting → granted ──(session end | lock | its o
 - Grants live in broker memory. A fresh OpenCode plugin instance issues a new
   token when it opens a saved session. The omp extension issues a new token
   and registration when it opens a saved session or changes the owner's ID.
-- After `REGISTER` succeeds, omp records the exact registration name and token
-  file path in `<runtime>/secretsd-omp`. The filename keys the record by Linux
-  PID namespace, process ID, kernel start time, and registration name. The
-  directory is `0700` and records are `0600`. Token bytes stay in the token file.
-- Retirement unlinks the token file and sends `UNREGISTER` for that anchor's
-  exact name. On owner shutdown, a single one-second deadline covers the handshake
-  and command. Before the next registration, omp spends up to 500 ms retrying
-  records from the same process, including after `/restart` replaces its
-  image, and from dead owners in the same PID namespace. Live owners keep
-  their files and grants. A failed retirement keeps its record for the next
-  registration attempt. A lost reply may leave a record even when the broker
-  already revoked the registration. Repeating `UNREGISTER` is safe.
-- A token copy already held within the pinned process tree can still be used
-  while the broker cannot process retirement. Recovery needs the record,
-  which can be missing if the owner died before writing it, the write failed,
-  or the runtime directory was removed.
+- Retirement aborts in-flight requests, unlinks the token file, then sends
+  `UNREGISTER` for the anchor's exact name. Owner shutdown uses one
+  one-second deadline for the handshake and command.
+- `/restart` replaces the omp image in the same PID, leaving the registered
+  holder alive. If shutdown gets no reply within one second and the broker
+  never applies `UNREGISTER`, processes in that tree that read the old token
+  before unlink can still use it until the daemon restarts, subject to grant
+  expiry or revocation. Version 3.8.14 displaced the old registration when
+  the new image registered under the same name. That also let a late
+  `UNREGISTER` remove the replacement. Per-anchor names prevent a late
+  command from reaching the replacement and end same-name displacement.
+- Protocol version 5 is planned to bind each registration to a live
+  connection. Exec or process death closes that connection and ends its
+  registration. A late command can affect only the old connection, and
+  retirement needs no client-side command.
 - Plaintext lifetime = union of active grants for that key; zeroized when
   the last grant dies.
 

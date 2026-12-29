@@ -47,25 +47,7 @@
  */
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { randomBytes } from "node:crypto";
-import {
-	chmodSync,
-	closeSync,
-	constants,
-	existsSync,
-	fchmodSync,
-	fstatSync,
-	lstatSync,
-	mkdirSync,
-	opendirSync,
-	openSync,
-	readFileSync,
-	readlinkSync,
-	readSync,
-	renameSync,
-	rmSync,
-	statSync,
-	writeFileSync,
-} from "node:fs";
+import { existsSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -91,7 +73,6 @@ const SKILLS_DIRECTORY = resolve(extensionDir, "../../skills");
 
 // Leave time within omp's 2 s shutdown handler cap for local teardown.
 const SHUTDOWN_TIMEOUT_MS = 1_000;
-const RECOVERY_TIMEOUT_MS = 500;
 
 /// The process-wide identity every `secretsdOmpExtension` instance shares: one
 /// token, one broker registration, one BrokerClient, regardless of how many
@@ -105,7 +86,6 @@ export type SharedAnchor = {
 	brokerInstance: string;
 	registered: boolean;
 	registration: Promise<void> | null;
-	retirementRecord?: string;
 	/// Aborts every in-flight `secrets_request` pinned to this anchor. Fired
 	/// by the owner's `session_shutdown` and by the re-key path in
 	/// `session_info_changed` -- both BEFORE the token file disappears or the
@@ -148,161 +128,6 @@ function issueAnchorIdentity(runtimeDir: string, ownerSessionId: string) {
 	const prefix = ownerSessionId.slice(0, REGISTRATION_NAME_MAX - SUFFIX);
 	const registrationName = `${prefix}_${randomBytes(8).toString("hex")}`;
 	return { ownerSessionId, registrationName, state: issueTokenFile(runtimeDir, registrationName) };
-}
-
-// Separate records let a successful re-key coexist with an older retirement
-// that the broker has yet to acknowledge. The file contains only the token path.
-const RETIREMENT_RECORD = /^(\d+)-([1-9]\d*)-(\d+)-([A-Za-z0-9][A-Za-z0-9_-]{0,110}_[a-f0-9]{16})\.retire$/;
-
-function hasErrno(error: unknown, code: string): boolean {
-	return error instanceof Error && "code" in error && error.code === code;
-}
-
-function processStartTime(pid: number): string | undefined {
-	let stat: string;
-	try {
-		stat = readFileSync(`/proc/${pid}/stat`, "utf8");
-	} catch (error) {
-		if (!hasErrno(error, "ENOENT")) throw error;
-		// An unreadable /proc entry is not proof that a process has exited.
-		try {
-			process.kill(pid, 0);
-		} catch (probeError) {
-			if (hasErrno(probeError, "ESRCH")) return undefined;
-			throw probeError;
-		}
-		throw error;
-	}
-	// The process name can contain spaces and ')'. The last ')' ends field 2.
-	const endOfName = stat.lastIndexOf(")");
-	const startTime = stat.slice(endOfName + 2).split(/\s+/, 20)[19];
-	if (endOfName < 0 || !startTime || !/^\d+$/.test(startTime)) throw new Error(`cannot read start time for PID ${pid}`);
-	return startTime;
-}
-
-function currentProcessIdentity() {
-	const namespace = /^pid:\[(\d+)\]$/.exec(readlinkSync("/proc/self/ns/pid"))?.[1];
-	const startTime = processStartTime(process.pid);
-	if (!namespace || !startTime) throw new Error("cannot read the current process identity");
-	return { namespace, startTime };
-}
-
-function retirementDirectory(runtimeDir: string, create = false): string {
-	const runtime = statSync(runtimeDir);
-	if (!runtime.isDirectory() || runtime.uid !== process.getuid?.() || (runtime.mode & 0o022) !== 0) {
-		throw new Error(`unsafe runtime directory ${runtimeDir}`);
-	}
-	const path = resolve(runtimeDir, "secretsd-omp");
-	if (create) {
-		try {
-			mkdirSync(path, { mode: 0o700 });
-		} catch (error) {
-			if (!hasErrno(error, "EEXIST")) throw error;
-		}
-	}
-	const info = lstatSync(path);
-	if (!info.isDirectory() || info.uid !== process.getuid?.()) throw new Error(`unsafe directory ${path}`);
-	if (create) chmodSync(path, 0o700);
-	else if ((info.mode & 0o777) !== 0o700) throw new Error(`unsafe mode for ${path}`);
-	return path;
-}
-
-function recordRegistration(anchor: SharedAnchor): string {
-	const { namespace, startTime } = currentProcessIdentity();
-	const directory = retirementDirectory(anchor.runtimeDir, true);
-	const path = resolve(directory, `${namespace}-${process.pid}-${startTime}-${anchor.registrationName}.retire`);
-	const temporary = `${path}.${randomBytes(6).toString("hex")}.tmp`;
-	const fd = openSync(temporary, "wx", 0o600);
-	try {
-		writeFileSync(fd, resolve(anchor.state.tokenFile), "utf8");
-		fchmodSync(fd, 0o600);
-		renameSync(temporary, path);
-	} finally {
-		closeSync(fd);
-		rmSync(temporary, { force: true });
-	}
-	return path;
-}
-
-function validateRetirementRecord(recordPath: string, tokenFile: string): void {
-	const fd = openSync(recordPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-	try {
-		const stats = fstatSync(fd);
-		const bytes = Buffer.alloc(Buffer.byteLength(tokenFile) + 1);
-		if (
-			!stats.isFile() ||
-			stats.uid !== process.getuid?.() ||
-			(stats.mode & 0o777) !== 0o600 ||
-			stats.size !== bytes.length - 1 ||
-			readSync(fd, bytes) !== stats.size ||
-			bytes.toString("utf8", 0, stats.size) !== tokenFile
-		) {
-			throw new Error("invalid retirement record");
-		}
-	} finally {
-		closeSync(fd);
-	}
-}
-
-async function recoverRetirements(anchor: SharedAnchor): Promise<void> {
-	let directory: string;
-	try {
-		directory = retirementDirectory(anchor.runtimeDir);
-	} catch (error) {
-		if (hasErrno(error, "ENOENT")) return;
-		throw error;
-	}
-	const { namespace, startTime } = currentProcessIdentity();
-	const deadline = performance.now() + RECOVERY_TIMEOUT_MS;
-	const signal = AbortSignal.any([AbortSignal.timeout(RECOVERY_TIMEOUT_MS), anchor.abort.signal]);
-	const records = opendirSync(directory);
-	try {
-		while (!signal.aborted && performance.now() < deadline) {
-			const entry = records.readSync();
-			if (!entry) break;
-			const match = RETIREMENT_RECORD.exec(entry.name);
-			if (!entry.isFile() || !match || match[1] !== namespace || match[4] === anchor.registrationName) continue;
-			const [, , pidField, recordedStart, name] = match;
-			const pid = Number(pidField);
-			try {
-				const sameProcess = pid === process.pid && recordedStart === startTime;
-				if (!sameProcess && processStartTime(pid) === recordedStart) continue;
-				const recordPath = resolve(directory, entry.name);
-				const tokenFile = resolve(anchor.runtimeDir, "secretsd", `${name}.token`);
-				validateRetirementRecord(recordPath, tokenFile);
-				rmSync(tokenFile, { force: true });
-				await anchor.broker.unregister(name, signal);
-				rmSync(recordPath, { force: true });
-			} catch (error) {
-				// A concurrent recovery may already have removed this record.
-				if (!hasErrno(error, "ENOENT") && !anchor.abort.signal.aborted) {
-					console.warn(`secretsd: retirement of ${name} deferred (${String(error)})`);
-				}
-			}
-		}
-	} finally {
-		records.closeSync();
-	}
-}
-
-async function retireAnchor(anchor: SharedAnchor, registered: boolean, signal?: AbortSignal): Promise<void> {
-	let fileRemoved = false;
-	try {
-		removeTokenFile(anchor.state);
-		fileRemoved = true;
-	} catch (error) {
-		console.warn(`secretsd: token file removal deferred (${String(error)})`);
-	}
-	if (!registered) return;
-	try {
-		await anchor.broker.unregister(anchor.registrationName, signal);
-		if (fileRemoved && anchor.retirementRecord) {
-			retirementDirectory(anchor.runtimeDir);
-			rmSync(anchor.retirementRecord, { force: true });
-		}
-	} catch {
-		// The record lets the next registration retry a missed retirement.
-	}
 }
 
 function createAnchor(sessionID: string): SharedAnchor {
@@ -380,27 +205,26 @@ async function ensureRegistered(anchor: SharedAnchor): Promise<SessionState> {
 	// a round trip, during which teardown or a re-key may have retired this
 	// anchor.
 	assertAnchorLive(anchor);
-	const registration = (async () => {
-		await recoverRetirements(anchor).catch((error) => {
-			console.warn(`secretsd: retirement recovery deferred (${String(error)})`);
+	const registration = anchor.broker
+		.register(anchor.state, anchor.registrationName, process.pid)
+		.then(async () => {
+			if (getAnchor() !== anchor || anchor.abort.signal.aborted) {
+				// Retired while REGISTER was on the wire: the daemon now
+				// believes this token is registered, but nobody here does.
+				// Compensate so it doesn't keep a live scope for an anchor
+				// this process has abandoned, and never flip `registered`.
+				try {
+					await anchor.broker.unregister(anchor.registrationName);
+				} catch {
+					// Best effort when the daemon is unreachable.
+				}
+				throw new Error("secretsd session ended during the request");
+			}
+			anchor.registered = true;
+		})
+		.finally(() => {
+			anchor.registration = null;
 		});
-		assertAnchorLive(anchor);
-		await anchor.broker.register(anchor.state, anchor.registrationName, process.pid);
-		try {
-			anchor.retirementRecord = recordRegistration(anchor);
-		} catch (error) {
-			console.warn(`secretsd: could not record registration (${String(error)})`);
-		}
-		if (getAnchor() !== anchor || anchor.abort.signal.aborted) {
-			// REGISTER succeeded after retirement. Acknowledge its cleanup or
-			// leave the record available to the next registration attempt.
-			await retireAnchor(anchor, true);
-			throw new Error("secretsd session ended during the request");
-		}
-		anchor.registered = true;
-	})().finally(() => {
-		anchor.registration = null;
-	});
 	anchor.registration = registration;
 	await registration;
 	return anchor.state;
@@ -624,7 +448,6 @@ export default function secretsdOmpExtension(pi: ExtensionAPI) {
 				...issueAnchorIdentity(previous.runtimeDir, id),
 				registered: false,
 				registration: null,
-				retirementRecord: undefined,
 				// A fresh controller: `next` is a new presence-proof scope, so it
 				// must not inherit `previous.abort`, which is about to fire.
 				abort: new AbortController(),
@@ -637,7 +460,14 @@ export default function secretsdOmpExtension(pi: ExtensionAPI) {
 		// `secrets_request` still in flight against `previous` must fail loudly
 		// rather than resurrect it via `reregister`.
 		previous.abort.abort();
-		await retireAnchor(previous, previous.registered);
+		removeTokenFile(previous.state);
+		if (previous.registered) {
+			try {
+				await previous.broker.unregister(previous.registrationName);
+			} catch {
+				// Best effort when the daemon is unreachable.
+			}
+		}
 		try {
 			await ensureRegistered(next);
 		} catch {
@@ -683,10 +513,15 @@ export default function secretsdOmpExtension(pi: ExtensionAPI) {
 		// resurrect the anchor via `reregister` after teardown starts.
 		anchor.abort.abort();
 		try {
-			// Keep the aborted anchor visible while the broker may still be
-			// working so subagents cannot claim a replacement during shutdown.
-			await retireAnchor(anchor, anchor.registered, AbortSignal.timeout(SHUTDOWN_TIMEOUT_MS));
+			removeTokenFile(anchor.state);
 		} finally {
+			// Keep the aborted anchor visible until the deadline so subagents
+			// can't claim a replacement while this process is shutting down.
+			if (anchor.registered) {
+				await anchor.broker
+					.unregister(anchor.registrationName, AbortSignal.timeout(SHUTDOWN_TIMEOUT_MS))
+					.catch(() => {});
+			}
 			setAnchor(undefined);
 		}
 	});
