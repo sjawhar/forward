@@ -143,9 +143,14 @@ impl Harness {
             request_ttl: settings.request_ttl,
             max_pending_per_scope: 2,
         };
-        std::thread::spawn(move || secrets::run(config));
+        let daemon = std::thread::spawn(move || secrets::run(config));
         let started = std::time::Instant::now();
         while !listening(&socket) {
+            assert!(
+                !daemon.is_finished(),
+                "the daemon stopped before it listened on {}",
+                socket.display()
+            );
             assert!(
                 started.elapsed() < Duration::from_secs(10),
                 "the daemon did not listen on {}",

@@ -1,7 +1,9 @@
 /// Send one frame from a *separate process*, so the daemon pins a peer identity
-/// that is not this test process, and return the reply line. python3 is how
-/// `e2e-client-harness.sh` already writes protocol frames. A reply cut off
-/// before its newline fails the sender, so a partial frame never reads as one.
+/// that is not this test process, and return the reply line. The process is a
+/// child of this one, so it is inside any session this process registered.
+/// python3 is how `e2e-client-harness.sh` already writes protocol frames. A
+/// reply cut off before its newline fails the sender, so a partial frame never
+/// reads as one.
 fn send_from_another_process(socket: &Path, line: &str) -> String {
     let script = concat!(
         "import socket,sys\n",

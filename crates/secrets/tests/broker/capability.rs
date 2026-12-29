@@ -6,7 +6,7 @@
 
 use super::{
     Harness, HarnessSettings, TOKEN_A, TOKEN_B, install_request_log_capture, request_log, send_to,
-    token, wait_for_path,
+    token, wait_for_marker,
 };
 
 fn receipt_from(header: &str) -> String {

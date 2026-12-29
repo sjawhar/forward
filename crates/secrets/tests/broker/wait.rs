@@ -1,8 +1,20 @@
-/// Wait until a fixture's marker exists. A fixture publishes each marker by
-/// rename, so a reader that sees the file reads it whole.
-fn wait_for_path(path: &Path) {
+/// Wait until a fixture's marker exists, while `request`, the request that
+/// runs the fixture, is in flight. A fixture publishes each marker by rename,
+/// so a reader that sees the file reads it whole. A request that ends without
+/// the marker fails the wait at once, so a run's outcome never rests on a time
+/// budget; the 10 s limit only stops a wedged daemon from hanging the run.
+fn wait_for_marker<T>(path: &Path, request: &std::thread::JoinHandle<T>) {
     let started = std::time::Instant::now();
     while !path.exists() {
+        if request.is_finished() {
+            // Look again: the marker may have landed just before the request ended.
+            assert!(
+                path.exists(),
+                "the request ended before its fixture published {}",
+                path.display()
+            );
+            return;
+        }
         assert!(
             started.elapsed() < Duration::from_secs(10),
             "marker did not appear: {}",
@@ -20,14 +32,25 @@ fn listening(socket: &Path) -> bool {
         return false;
     };
     // Each row is seven columns (Num RefCount Protocol Flags Type St Inode),
-    // one space, then the path, which may itself hold spaces or any byte.
-    // Flags 0x10000 is `__SO_ACCEPTCON`, set by `listen`.
-    let path = [b" ", socket.as_os_str().as_bytes()].concat();
-    table.split(|byte| *byte == b'\n').skip(1).any(|row| {
-        let Some(columns) = row.strip_suffix(path.as_slice()) else {
-            return false;
-        };
-        let columns: Vec<&str> = std::str::from_utf8(columns)
+    // one space, the path as raw bytes, and a newline. A path may hold spaces,
+    // newlines or any other byte, so split the table on the whole path with its
+    // leading space and trailing newline: whatever a match leaves before it
+    // ends with that row's columns. Flags 0x10000 is `__SO_ACCEPTCON`, set by
+    // `listen`.
+    let needle = [b" ", socket.as_os_str().as_bytes(), b"\n"].concat();
+    let mut before = Vec::new();
+    let mut rest = table.as_slice();
+    while let Some(at) = rest
+        .windows(needle.len())
+        .position(|window| window == needle)
+    {
+        let (head, tail) = rest.split_at(at);
+        before.push(head);
+        rest = tail.get(needle.len()..).unwrap_or_default();
+    }
+    before.into_iter().any(|head| {
+        let row = head.rsplit(|byte| *byte == b'\n').next().unwrap_or_default();
+        let columns: Vec<&str> = std::str::from_utf8(row)
             .map(|columns| columns.split_whitespace().collect())
             .unwrap_or_default();
         columns.len() == 7

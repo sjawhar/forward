@@ -91,7 +91,7 @@ fn a_lock_racing_an_in_flight_authorize_leaves_no_redeemable_receipt() {
     });
     // The hang marker appears when fake-sops-hang starts: the decrypt is now
     // actually in flight, so the LOCK below genuinely races the ceremony.
-    wait_for_path(&marker);
+    wait_for_marker(&marker, &authorize);
     harness.send("LOCK");
 
     let reply = authorize.join().unwrap();

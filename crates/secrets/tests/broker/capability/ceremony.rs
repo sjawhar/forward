@@ -73,7 +73,7 @@ fn a_denied_authorize_mints_no_receipt() {
     });
     // The hang marker appears when fake-sops-hang starts: the ceremony is now
     // genuinely mid-decrypt. A broken daemon fails the wait instead of hanging.
-    wait_for_path(&marker);
+    wait_for_marker(&marker, &authorize);
     // Request ids are sequential per daemon; the AUTHORIZE above is this
     // harness's first approval request, so it is id 1.
     harness.send("DENY\tid=1");

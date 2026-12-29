@@ -214,13 +214,13 @@ fn deny_kills_the_hanging_sops_process_group() {
     ));
     let socket = harness.socket().clone();
     let (response_tx, response_rx) = mpsc::channel();
-    std::thread::spawn(move || {
+    let request = std::thread::spawn(move || {
         let _ = response_tx.send(send_to(
             &socket,
             &format!("GET\tkey=DEEL_API_KEY\ttoken={}", token(TOKEN_A)),
         ));
     });
-    wait_for_path(&marker);
+    wait_for_marker(&marker, &request);
     let process_id: i32 = std::fs::read_to_string(&marker)
         .unwrap()
         .trim()
@@ -330,13 +330,15 @@ fn a_foreign_process_cannot_take_over_a_session_that_holds_a_grant() {
     assert_eq!(payload, b"value-for-DEEL_API_KEY");
     let decrypts = harness.sops_invocations();
 
-    // When: a process outside this session's tree re-registers the same session
-    // and token, as a caller that had read the token file could.
+    // When: another process re-registers the same session and token, as a
+    // caller that had read the token file could. An in-process harness cannot
+    // start a process outside its own tree (tests/AGENTS.md, "Ancestry affects
+    // test shape"), so this one is a child of the session's root, and what the
+    // test checks is that REGISTER keeps the root it pinned: re-pinned to the
+    // child, which has exited, the root would no longer contain this process.
+    // `e2e-register-displacement.sh` arranges a true outsider.
     let reply = send_from_another_process(harness.socket(), &register);
-    assert!(
-        reply.starts_with("OK") || reply.starts_with("ERR\t"),
-        "the foreign REGISTER got no protocol reply: {reply:?}"
-    );
+    assert_eq!(reply, "OK\n", "re-registering with the session's own token");
 
     // Then: the session's root is untouched, so its owner still reads the value
     // from the same grant -- no new decrypt, so no new touch.

@@ -16,7 +16,7 @@ fn retry_two_scopes_do_not_block_a_later_successful_request() {
         &harness,
         format!("GET\tkey=ALWAYS_KEY\ttoken={}", token(TOKEN_A)),
     );
-    wait_for_path(harness.sops_attempt_marker());
+    wait_for_marker(harness.sops_attempt_marker(), &first);
     wait_for_attempts(1);
     let started = Instant::now();
 
@@ -45,7 +45,7 @@ fn retry_deny_between_attempts_stops_further_sops_calls() {
         &harness,
         format!("AUTHORIZE\tcap=browser\ttoken={}", token(TOKEN_A)),
     );
-    wait_for_path(harness.sops_attempt_marker());
+    wait_for_marker(harness.sops_attempt_marker(), &authorization);
     wait_for_attempts(1);
 
     let (denied, _) = harness.send("DENY\tid=1");
@@ -68,7 +68,7 @@ fn retry_lock_during_an_attempt_denies_without_a_receipt() {
         &harness,
         format!("AUTHORIZE\tcap=browser\ttoken={}", token(TOKEN_A)),
     );
-    wait_for_path(harness.sops_attempt_marker());
+    wait_for_marker(harness.sops_attempt_marker(), &authorization);
 
     let (locked, _) = harness.send("LOCK");
     std::fs::write(harness.wait_marker(), b"release").unwrap();
@@ -94,7 +94,7 @@ fn retry_lock_between_attempts_stops_further_sops_calls() {
         &harness,
         format!("AUTHORIZE\tcap=browser\ttoken={}", token(TOKEN_A)),
     );
-    wait_for_path(harness.sops_attempt_marker());
+    wait_for_marker(harness.sops_attempt_marker(), &authorization);
     wait_for_attempts(1);
 
     let (locked, _) = harness.send("LOCK");
@@ -121,7 +121,7 @@ fn retry_lock_keeps_a_never_attempted_token_request() {
         &harness,
         format!("GET\tkey=FIRST_KEY\ttoken={}", token(TOKEN_A)),
     );
-    wait_for_path(harness.sops_attempt_marker());
+    wait_for_marker(harness.sops_attempt_marker(), &first);
     let second = send_later(
         &harness,
         format!("GET\tkey=SECOND_KEY\ttoken={}", token(TOKEN_B)),

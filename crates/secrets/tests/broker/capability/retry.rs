@@ -51,8 +51,9 @@ fn wait_for_attempts(count: usize) {
 }
 
 /// Wait until `GRANTS` lists a pending request for `key`, so the daemon holds
-/// it before the test acts. Each exchange runs on its own thread, so the wait
-/// ends at its deadline even if the daemon stops answering mid-exchange. On a
+/// it before the test acts. An exchange starts only while time is left, on its
+/// own thread, and its reply is taken only within that time, so the wait ends
+/// at its deadline even if the daemon stops answering mid-exchange. On a
 /// timeout the wait marker is created first, so no fake sops is left waiting.
 fn wait_for_pending_request(harness: &Harness, key: &str) {
     let Some(deadline) = Instant::now().checked_add(Duration::from_secs(5)) else {
@@ -60,11 +61,11 @@ fn wait_for_pending_request(harness: &Harness, key: &str) {
     };
     let row = format!("request\t{key}\t");
     let mut listing = String::new();
-    loop {
+    let left = || Some(deadline.saturating_duration_since(Instant::now())).filter(|t| !t.is_zero());
+    while let Some(remaining) = left() {
         let (sender, receiver) = std::sync::mpsc::channel();
         let socket = harness.socket().clone();
         thread::spawn(move || sender.send(send_to(&socket, "GRANTS")));
-        let remaining = deadline.saturating_duration_since(Instant::now());
         let Ok((_, payload)) = receiver.recv_timeout(remaining) else {
             break;
         };
