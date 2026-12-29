@@ -2,10 +2,28 @@
 //!
 //! A process's name is the name field of its `/proc/<pid>/stat`, which the
 //! same read gives with its parent and start time, so the walk decides on the
-//! name and records the start time of one read. `is_omp_name` states the rule.
+//! name and records the start time of one read. [`name_kind`] states the rule.
 
 use crate::anchored::{AnchoredPeer, Process};
 use crate::{MAX_ANCESTRY_HOPS, Step, read_stat, walk};
+
+/// What a process's name, the name field of its `/proc/<pid>/stat`, says
+/// about omp. [`name_kind`] decides it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum NameKind {
+    /// Exactly `omp`: the process a walk anchors on.
+    Omp,
+    /// `omp ` and more: one of omp's own helper processes, which name
+    /// themselves (`omp daemon broker`, `omp lsp mux`, `omp ida <id>`, `omp
+    /// tiny <model>`, `omp mnemopi embed <model>`). The launch broker and the
+    /// LSP multiplexer serve more than one session, and the omp above each is
+    /// whichever session started it, so a walk that meets a helper stops with
+    /// no omp rather than give a helper's child that session.
+    OmpHelper,
+    /// Any other name.
+    Other,
+}
 
 /// An `omp` process instance, identified by pid and kernel start time.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -77,7 +95,8 @@ pub fn nearest_omp_from_with(
 /// Walk up from `pid`'s parent to the nearest process named `omp`, deciding on
 /// the `omp` and recording the `start` of one `lookup` per process, so a pid
 /// recycled between two reads cannot pair one process's name with another's
-/// start time.
+/// start time. An omp helper on the way ends the walk with none
+/// ([`NameKind::OmpHelper`]).
 fn nearest_omp_with(
     pid: u32,
     lookup: &mut dyn FnMut(u32) -> Option<Process>,
@@ -92,9 +111,13 @@ fn nearest_omp_with(
         let Some(process) = lookup(current) else {
             return Step::Stop;
         };
-        if process.omp {
-            found = Some((current, process.start));
-            return Step::Match;
+        match process.name {
+            NameKind::Omp => {
+                found = Some((current, process.start));
+                return Step::Match;
+            }
+            NameKind::OmpHelper => return Step::Stop,
+            NameKind::Other => {}
         }
         if process.parent <= 1 || process.parent == current {
             return Step::Stop;
@@ -104,16 +127,24 @@ fn nearest_omp_with(
     found
 }
 
-/// Whether a process name, the name field of `/proc/<pid>/stat`, is omp's:
-/// exactly `omp`. The kernel sets the name at exec from the last part of the
-/// executed file's path, cut to 15 bytes, and a process can change its own
-/// name with `prctl(PR_SET_NAME)`; argv never counts. So `omp (deleted)` and
-/// `omp daemon brok` are not omp, and an omp whose binary was deleted while it
-/// runs, such as a pruned mise version, keeps its name and still counts. The
-/// anchor walk, the pinned peer's walk and `session_label` all decide through
-/// this one function.
-pub(crate) fn is_omp_name(name: &str) -> bool {
-    name == "omp"
+/// What a process name, the name field of `/proc/<pid>/stat`, says about omp.
+/// The kernel sets the name at exec from the last part of the executed file's
+/// path, cut to 15 bytes, and a process can change its own name with
+/// `prctl(PR_SET_NAME)`; argv never counts. So only exactly `omp` is omp: `omp
+/// (deleted)` and `xomp` are not, and an omp whose binary was deleted while it
+/// runs, such as a pruned mise version, keeps its name and still counts. A name
+/// that begins `omp ` is one of omp's helpers, which set it themselves: the
+/// launch broker's `omp daemon broker` reads `omp daemon brok`. The anchor
+/// walk, the pinned peer's walk and `session_label` all decide through this one
+/// function.
+pub(crate) fn name_kind(name: &str) -> NameKind {
+    if name == "omp" {
+        NameKind::Omp
+    } else if name.starts_with("omp ") {
+        NameKind::OmpHelper
+    } else {
+        NameKind::Other
+    }
 }
 
 fn read_process_state(pid: u32) -> Option<(u64, char)> {
@@ -131,6 +162,6 @@ pub(crate) fn stat_process(pid: u32) -> Option<Process> {
         argv: Vec::new(),
         parent: stat.parent,
         start: stat.start,
-        omp: stat.omp,
+        name: stat.name,
     })
 }

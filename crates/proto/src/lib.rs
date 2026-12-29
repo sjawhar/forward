@@ -81,7 +81,8 @@ pub enum ErrCode {
     /// Token was not issued by a registered session.
     UnknownToken,
     /// No scope accompanied the request: no session token, no usable tty, and
-    /// for `AUTHORIZE` no omp process above the caller either.
+    /// for `AUTHORIZE` no eligible omp process above the caller either (the
+    /// search stops at one of omp's helpers, named `omp <helper>`).
     NoScope,
     /// Tokenless request arrived from a tty known to belong to an agent session.
     AgentTty,

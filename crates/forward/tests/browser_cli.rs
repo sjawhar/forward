@@ -126,3 +126,52 @@ fn a_missing_session_token_file_refuses_before_either_socket() {
     assert!(stderr.contains("does not exist"), "{stderr}");
     assert!(stderr.contains("current session's own shell"), "{stderr}");
 }
+
+#[test]
+fn a_grant_under_omps_launch_broker_refuses_before_either_socket() {
+    let directory = tempfile::tempdir().unwrap();
+    let runtime = directory.path();
+    std::fs::create_dir(runtime.join("forward")).unwrap();
+    let serve = UnixListener::bind(runtime.join("forward/browser-grant.sock")).unwrap();
+    serve.set_nonblocking(true).unwrap();
+    let broker_socket = runtime.join("broker.sock");
+    let broker = UnixListener::bind(&broker_socket).unwrap();
+    broker.set_nonblocking(true).unwrap();
+    let config = runtime.join("config.toml");
+    std::fs::write(&config, "").unwrap();
+    // omp runs forward through a process named as omp's launch broker names itself. The broker
+    // serves every session of its project and its parent is whichever omp started it, so that
+    // omp is no session of this command's. Symlinks, for the reason the test above gives.
+    let omp = runtime.join("omp");
+    let launch_broker = runtime.join("omp daemon brok");
+    for path in [&omp, &launch_broker] {
+        std::os::unix::fs::symlink("/bin/sh", path).unwrap();
+    }
+
+    let output = Command::new(&omp)
+        .args([
+            "-c",
+            r#"h=$1; shift; "$h" -c '"$@"; exit $?' "$h" "$@"; exit $?"#,
+            "omp",
+        ])
+        .arg(&launch_broker)
+        .arg(env!("CARGO_BIN_EXE_forward"))
+        .args(["browser", "grant", "--config"])
+        .arg(&config)
+        .env("XDG_RUNTIME_DIR", runtime)
+        .env("SECRETSD_SOCK", &broker_socket)
+        .env_remove("SECRETSD_SESSION_TOKEN_FILE")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+
+    for (service, listener) in [("forward serve", serve), ("secretsd", broker)] {
+        assert!(
+            matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
+            "browser grant contacted {service}"
+        );
+    }
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("launch broker"), "{stderr}");
+}

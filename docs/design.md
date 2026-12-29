@@ -57,7 +57,12 @@ secrets keep working unattended with zero interaction, exactly as today.
   user can set its own name with `prctl(PR_SET_NAME)`. A script run directly,
   or a symlink, named `omp` passes the test, as does a copy of a binary named
   `omp`. Each such process gets an omp capability scope for the processes
-  below it. The omp test is no boundary against a program of the same user:
+  below it. The walk treats a name that begins `omp ` as a helper boundary:
+  omp names its own helpers that way, such as the launch broker
+  (`omp daemon brok`) and the LSP multiplexer (`omp lsp mux`), and each serves
+  more than one session. The walk stops at such a process and finds no
+  eligible omp, so a tokenless `AUTHORIZE` from below it that has no terminal
+  either gets `NO_SCOPE`. The omp test is no boundary against a program of the same user:
   the omp anchor only makes a grant's process tree smaller. Each capability
   authorization, these included, runs a fresh decrypt and needs its own touch.
   The audit record includes `scope_kind` and `scope_omp_pid`.
@@ -446,6 +451,7 @@ REDEEM\treceipt=<64-hex>\tcap=<name>\n
 
 The token and terminal forms are scopes. The scope-less form makes the broker
 use the pinned caller's nearest omp process, and only `AUTHORIZE` accepts it.
+The walk to it stops, with no scope, at one of omp's helper processes.
 The authorization reply is a receipt, never a capability value. The shared
 client waits at most 120 seconds for that reply. The default request time to
 live is 90 seconds; when the daemon has a longer request time to live, the

@@ -1,3 +1,4 @@
+use crate::omp::NameKind;
 use crate::{Stat, parse_stat};
 
 /// A `stat` line whose name field is `name`: state `S`, parent 99 and
@@ -14,26 +15,30 @@ fn parse_stat_reads_state_parent_start_time_and_the_name_omp() {
             state: 'S',
             parent: 99,
             start: 123_456,
-            omp: true,
+            name: NameKind::Omp,
         })
     );
 }
 
 #[test]
-fn only_the_name_omp_exactly_is_omp() {
+fn only_the_name_omp_exactly_is_omp_and_omp_space_names_a_helper() {
     // omp's worker daemon broker runs the file `omp` and sets its own name with
     // prctl(PR_SET_NAME); the kernel keeps 15 bytes of it, `omp daemon brok`.
-    // And the kernel never names a running omp `omp (deleted)`, even one whose
-    // binary was deleted. The name starts after the first `(`, so `x (omp` is
-    // not omp, though the text after its last `(` is.
-    for name in [
-        "omp daemon brok",
-        "omp (deleted)",
-        "xomp",
-        "omp ",
-        "omp)",
-        "",
-        "x (omp",
+    // Every name omp gives a helper begins `omp `. The kernel never names a
+    // running omp `omp (deleted)`, even one whose binary was deleted, so only
+    // a process that set that name itself has it, and it ends a walk like a
+    // helper. The name starts after the first `(`, so `x (omp` is not omp,
+    // though the text after its last `(` is.
+    for (name, expected) in [
+        ("omp daemon brok", NameKind::OmpHelper),
+        ("omp lsp mux", NameKind::OmpHelper),
+        ("omp (deleted)", NameKind::OmpHelper),
+        ("omp ", NameKind::OmpHelper),
+        ("xomp", NameKind::Other),
+        ("omp)", NameKind::Other),
+        ("ompx", NameKind::Other),
+        ("", NameKind::Other),
+        ("x (omp", NameKind::Other),
     ] {
         assert_eq!(
             parse_stat(&line(name)),
@@ -41,7 +46,7 @@ fn only_the_name_omp_exactly_is_omp() {
                 state: 'S',
                 parent: 99,
                 start: 123_456,
-                omp: false,
+                name: expected,
             }),
             "{name:?}"
         );
@@ -60,7 +65,7 @@ fn a_comm_with_a_paren_and_spaces_cannot_move_the_stat_fields() {
             state: 'R',
             parent: 77,
             start: 555,
-            omp: false,
+            name: NameKind::Other,
         })
     );
 }
@@ -77,7 +82,7 @@ fn a_name_holding_a_paren_and_fields_is_not_omp_and_cannot_move_the_fields() {
                 state: 'S',
                 parent: 99,
                 start: 123_456,
-                omp: false,
+                name: NameKind::Other,
             }),
             "{name:?}"
         );

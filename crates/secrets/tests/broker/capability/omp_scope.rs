@@ -113,6 +113,58 @@ fn omp_scope_no_omp_refuses_before_sops_runs() {
     assert_eq!(harness.sops_invocations(), 0);
 }
 
+/// `omp` runs a process named `$1`, which runs python3 with the frames. Each
+/// `; :` keeps a shell from exec'ing its command, so both stay in the chain.
+const THROUGH: &str = "h=$1; shift; \"$h\" -c 'python3 -c \"$0\" \"$@\"; :' \"$@\"; :";
+
+/// Send `frame` from a process that a process named `omp` runs through one
+/// named `middle`. Both are symlinks to `/bin/sh`: exec takes the name from the
+/// path, and nothing can hold a symlink open for writing.
+fn frame_through(middle: &str, socket: &Path, frame: &str) -> String {
+    let directory = tempfile::tempdir().unwrap();
+    let omp = directory.path().join("omp");
+    let middle = directory.path().join(middle);
+    for path in [&omp, &middle] {
+        std::os::unix::fs::symlink("/bin/sh", path).unwrap();
+    }
+    let output = Command::new(&omp)
+        .arg("-c")
+        .arg(THROUGH)
+        .arg("omp")
+        .arg(&middle)
+        .arg(PYTHON_FRAMES)
+        .arg(socket)
+        .arg(frame)
+        .stderr(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn omp_scope_a_caller_under_omps_launch_broker_gets_no_scope_before_sops_runs() {
+    require_python();
+    let harness = Harness::start(&["CAP_BROWSER"]);
+    // The control: the same chain with a middle process of another name is
+    // scoped to the omp, so the chain itself reaches the daemon as an omp's.
+    let control = frame_through("service", harness.socket(), "AUTHORIZE\tcap=browser");
+    assert!(
+        control.starts_with("OK\tstatus=authorized receipt="),
+        "{control}"
+    );
+    let decrypts = harness.sops_invocations();
+
+    // omp's launch broker serves every session of its project, and its parent
+    // is whichever omp started it: a service of one session would get the
+    // scope of another.
+    let reply = frame_through("omp daemon brok", harness.socket(), "AUTHORIZE\tcap=browser");
+
+    assert!(reply.contains("NO_SCOPE"), "{reply}");
+    assert_eq!(harness.sops_invocations(), decrypts);
+}
+
 #[test]
 #[cfg_attr(miri, ignore)]
 fn omp_scope_secret_operations_do_not_use_the_omp_scope() {

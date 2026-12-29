@@ -14,7 +14,8 @@
 //!   inheriting authority.
 //! - [`omp::OmpProcess`] identifies the nearest enclosing process named `omp`,
 //!   selected by the name field of its `/proc/<pid>/stat` and paired with the
-//!   start time of that same read.
+//!   start time of that same read. One of omp's own helper processes on the
+//!   way, such as its launch broker, ends that walk with none.
 //!
 //! A single identity type would make that difference invisible to every
 //! downstream caller, so a future change could route a secrets decision through
@@ -124,10 +125,10 @@ pub(crate) struct Stat {
     pub(crate) parent: u32,
     /// Kernel start time, which distinguishes a recycled pid.
     pub(crate) start: u64,
-    /// Whether the process's name is omp's, by [`omp::is_omp_name`]. The
+    /// What the process's name says about omp, by [`omp::name_kind`]. The
     /// verdict rather than the name, so this stays `Copy` and a walk reads it
     /// without an allocation per hop.
-    pub(crate) omp: bool,
+    pub(crate) name: omp::NameKind,
 }
 
 /// Read `/proc/<pid>/stat`; `None` when it cannot be read or parsed. A name
@@ -137,11 +138,11 @@ pub(crate) fn read_stat(pid: u32) -> Option<Stat> {
 }
 
 /// Parse a `/proc/<pid>/stat` line: the name as [`stat_name`] finds it, which
-/// decides `omp`, and, after the name as [`stat_fields`] finds them, state
+/// decides `name`, and, after the name as [`stat_fields`] finds them, state
 /// (field 3), ppid (field 4) and starttime (field 22). `None` for a line with
 /// no `(` before its last `)`, or one cut before starttime.
 pub(crate) fn parse_stat(line: &str) -> Option<Stat> {
-    let omp = omp::is_omp_name(stat_name(line)?);
+    let name = omp::name_kind(stat_name(line)?);
     let mut fields = stat_fields(line)?.split_whitespace();
     let state = fields.next()?.chars().next()?;
     let parent = fields.next()?.parse().ok()?;
@@ -151,7 +152,7 @@ pub(crate) fn parse_stat(line: &str) -> Option<Stat> {
         state,
         parent,
         start,
-        omp,
+        name,
     })
 }
 

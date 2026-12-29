@@ -1,13 +1,14 @@
 use std::collections::HashMap;
 
 use crate::anchored::{AnchoredPeer, Process, anchor_for_with, process_start, session_label_with};
+use crate::omp::NameKind;
 
 fn process(argv: &[&str], parent: u32, start: u64, omp: bool) -> Process {
     Process {
         argv: argv.iter().map(|part| (*part).to_owned()).collect(),
         parent,
         start,
-        omp,
+        name: if omp { NameKind::Omp } else { NameKind::Other },
     }
 }
 
@@ -73,7 +74,7 @@ fn a_forged_session_argv_cannot_widen_the_anchor() {
     // returned pid 30 and anchored the grant to a subtree the forger controls.
     // The narrower fallback -- the immediate parent -- is the correct answer.
     let mut forged = tree();
-    forged.get_mut(&30).expect("pid 30").omp = false;
+    forged.get_mut(&30).expect("pid 30").name = NameKind::Other;
     let anchor = anchor_for_with(40, &mut lookup(forged.clone())).expect("fallback");
 
     assert_eq!(

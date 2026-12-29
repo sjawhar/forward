@@ -2,7 +2,7 @@ use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-const NO_GRANT_SCOPE: &str = "forward: grant refused before any touch: no omp process runs above this command, and it has no session token and no terminal; run it from an omp session or an interactive terminal";
+const NO_GRANT_SCOPE: &str = "forward: grant refused before any touch: this command has no session token, no terminal, and no eligible omp process above it (the search stops at a process named 'omp <helper>', such as omp's launch broker, because a helper serves more than one session); run it from an omp session's own shell or an interactive terminal";
 const NESTED_SHELL: &str = "depth=$1; shift; if [ \"$depth\" -gt 1 ]; then sh -c \"$0\" \"$0\" \"$((depth - 1))\" \"$@\"; else \"$@\"; fi; status=$?; :; exit \"$status\"";
 // One shell past the hop cap, so the omp walk stops short of any omp running this test.
 const SHELLS: usize = containment::MAX_ANCESTRY_HOPS + 1;

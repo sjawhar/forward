@@ -56,7 +56,9 @@ not probed from forward`.
 
 A Legion pane runs under `omp` without `--resume` and has no terminal. It does
 not need a session token for `forward browser grant`: the broker uses the
-caller's nearest omp process as the capability scope.
+caller's nearest omp process as the capability scope. A named service that
+omp's launch broker runs has no such omp: the walk stops at the broker, which
+serves more than one session, so run the grant from the session's own shell.
 
 Run `forward browser grant` from the pane's bash tool, not from omp's eval
 kernel. The eval kernel is itself an `omp` executable, a child process of the
@@ -75,11 +77,14 @@ forward: the broker's approval queue is full; wait for a pending touch to resolv
 
 Wait until the first grant prints its endpoint or fails.
 
-With no session token, terminal, or omp process above the command, `forward
-browser grant` prints this line and exits before it contacts the broker:
+With no session token, no terminal, and no eligible omp process above the
+command, `forward browser grant` prints this line and exits before it contacts
+the broker. The search for an omp process stops at a process whose name begins
+`omp ` (one of omp's helpers, such as its launch broker), because a helper
+serves more than one session:
 
 ```text
-forward: grant refused before any touch: no omp process runs above this command, and it has no session token and no terminal; run it from an omp session or an interactive terminal
+forward: grant refused before any touch: this command has no session token, no terminal, and no eligible omp process above it (the search stops at a process named 'omp <helper>', such as omp's launch broker, because a helper serves more than one session); run it from an omp session's own shell or an interactive terminal
 ```
 
 This message means the command cannot form an authorization scope. No touch
