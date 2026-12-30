@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, setDefaultTimeout, spyOn, test } from "bun:test";
+import * as fs from "node:fs";
 import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { createInterface } from "node:readline";
@@ -12,17 +13,22 @@ import secretsdOmpExtension, {
 	getAnchor,
 	holderTimeouts,
 	humanTierGate,
+	newHolderLedger,
 	type ProcessRow,
 	setAnchor,
 	type SharedAnchor,
 	signalGroup,
 	signalSame,
+	stopRetiredHolders,
 } from "./secretsd.ts";
 
 // allow: SIZE_OK -- every process-shared-anchor scenario belongs in one file,
 // mirroring opencode/plugins/secretsd.test.ts.
 const HELLO = `HELLO\tversion=${PROTOCOL_VERSION}`;
 const HANDSHAKE = `OK\tversion=${PROTOCOL_VERSION} instance=test-instance\n`;
+// A stop, and `tagged`, read every process's `/proc` entry: about 1.5 s on a
+// host with 15,000 processes, several times in one test.
+setDefaultTimeout(30_000);
 
 const roots: string[] = [];
 // Every fake broker created by `fakeBroker` (or the specialized brokers built
@@ -78,11 +84,14 @@ afterEach(async () => {
 		await owner.exited;
 	}
 	for (const { proc, detached } of fixtureProcesses.splice(0)) {
-		try {
-			if (detached) process.kill(-proc.pid, "SIGKILL");
-			else proc.kill("SIGKILL");
-		} catch {
-			// Already gone.
+		// A fixture outside a group of its own stops with each process under it.
+		const pids = detached ? [-proc.pid] : [proc.pid, ...descendantsOf(proc.pid)];
+		for (const pid of pids) {
+			try {
+				process.kill(pid, "SIGKILL");
+			} catch {
+				// Already gone.
+			}
 		}
 		await proc.exited;
 	}
@@ -177,33 +186,42 @@ function delayedRegisterBroker(socketPath: string) {
 	};
 }
 
-// Model exact-name replacement and removal. The native probes check ancestry.
+// Model exact-name replacement and removal, and the grants a session holds,
+// which end with its registration. The native probes check ancestry.
 function fakeRegistry() {
 	const registrations = new Map<string, string>();
+	const grants = new Map<string, Set<string>>();
 	let instance = 1;
 	return {
 		restart() {
 			registrations.clear();
+			grants.clear();
 			instance++;
+		},
+		grant(session: string, key: string) {
+			grants.set(session, (grants.get(session) ?? new Set()).add(key));
 		},
 		respond(line: string): string {
 			if (line === HELLO) return `OK\tversion=${PROTOCOL_VERSION} instance=registry-${instance}\n`;
 			const [op, ...fields] = line.split("\t");
-			const { session, token } = Object.fromEntries(fields.map((field) => field.split("=")));
+			const { session, token, key } = Object.fromEntries(fields.map((field) => field.split("=")));
 			switch (op) {
 				case "REGISTER":
 					if (registrations.get(session) !== token && [...registrations.values()].includes(token)) {
 						return "ERR\tBAD_REQUEST\ttoken already bound to another session\n";
 					}
+					if (registrations.get(session) !== token) grants.delete(session);
 					registrations.set(session, token);
 					return "OK\n";
 				case "UNREGISTER":
 					registrations.delete(session);
+					grants.delete(session);
 					return "OK\n";
-				case "REQUEST":
-					return [...registrations.values()].includes(token)
-						? "ERR\tNOT_HUMAN_KEY\tfixture is agent tier\n"
-						: "ERR\tUNKNOWN_TOKEN\tunknown session token\n";
+				case "REQUEST": {
+					const owner = [...registrations].find(([, bound]) => bound === token)?.[0];
+					if (owner === undefined) return "ERR\tUNKNOWN_TOKEN\tunknown session token\n";
+					return grants.get(owner)?.has(key) ? "OK\tstatus=granted\n" : "ERR\tNOT_HUMAN_KEY\tfixture is agent tier\n";
+				}
 				default:
 					return "ERR\tUNKNOWN_OP\tunexpected fixture command\n";
 			}
@@ -760,6 +778,25 @@ async function childOf(parent: number): Promise<number> {
 	throw new Error(`process ${parent} started no child`);
 }
 
+/// Every process under `pid` now, from each thread's children file.
+function descendantsOf(pid: number): number[] {
+	const found: number[] = [];
+	for (let parents = [pid]; parents.length > 0; ) {
+		const children = parents.flatMap((parent) => {
+			try {
+				return readdirSync(`/proc/${parent}/task`).flatMap((tid) =>
+					readFileSync(`/proc/${parent}/task/${tid}/children`, "utf8").split(" ").filter(Boolean).map(Number),
+				);
+			} catch {
+				return [];
+			}
+		});
+		found.push(...children);
+		parents = children;
+	}
+	return found;
+}
+
 /// Whether `pid` runs: it exists and is not a zombie.
 function running(pid: number): boolean {
 	try {
@@ -860,7 +897,7 @@ test("a re-key stops each process holding a human-tier key under the retired ide
 	expect(notes).toHaveLength(1);
 	expect(notes[0]).toContain(`group ${server.pid}`);
 	expect(notes[0]).toContain(`pid ${inOwnGroup.pid}`);
-	expect(notes[0]).toContain("each has ended");
+	expect(notes[0]).toContain("each process the stop meant to end has ended");
 	const anchor = currentAnchor();
 	expect(anchor.registered).toBe(true);
 	expect(anchor.state.tokenFile).not.toBe(retired);
@@ -881,6 +918,9 @@ test.each(SWITCHES)("/%s stops the outgoing session's key holders, and what omp 
 	const owner = await mountSession(reason === "resume" ? to : from);
 	if (reason === "resume") await switchWithNotes(owner.handlers, "new", from);
 	const outgoing = currentAnchor().state;
+	registry.grant(currentAnchor().registrationName, "HUMAN_FIXTURE_KEY");
+	const client = new BrokerClient(process.env.SECRETSD_SOCK as string);
+	expect(await client.request("HUMAN_FIXTURE_KEY", outgoing, AbortSignal.timeout(2_000))).toBe("OK\tstatus=granted");
 	const server = spawnFixture({ SECRETSD_SESSION_TOKEN_FILE: outgoing.tokenFile, HUMAN_FIXTURE_KEY: "synthetic" });
 
 	await switchWithNotes(owner.handlers, reason, to);
@@ -891,9 +931,8 @@ test.each(SWITCHES)("/%s stops the outgoing session's key holders, and what omp 
 	expect(anchor.state.tokenFile).not.toBe(outgoing.tokenFile);
 	expect(process.env.SECRETSD_SESSION_TOKEN_FILE).toBe(anchor.state.tokenFile);
 	// The server omp starts again reads its token through that variable. The
-	// outgoing token is no longer registered, so none of its grants remain; the
-	// next one is registered and holds none yet.
-	const client = new BrokerClient(process.env.SECRETSD_SOCK as string);
+	// outgoing token is no longer registered, so its grant is gone; the next
+	// one is registered and holds none yet.
 	expect(await client.request("HUMAN_FIXTURE_KEY", outgoing, AbortSignal.timeout(2_000))).toStartWith("ERR\tUNKNOWN_TOKEN");
 	expect(await client.request("HUMAN_FIXTURE_KEY", anchor.state, AbortSignal.timeout(2_000))).toStartWith("ERR\tNOT_HUMAN_KEY");
 });
@@ -912,7 +951,7 @@ test("a holder in omp's own process group stops alone, and the group is never si
 			"const ledger = newHolderLedger();",
 			`ledger.retired.add(${JSON.stringify(retired)});`,
 			`const holder = Bun.spawn(["sh", "-c", "sleep 300 & wait"], { env: { PATH: process.env.PATH, SECRETSD_SESSION_TOKEN_FILE: ${JSON.stringify(retired)}, HUMAN_FIXTURE_KEY: "synthetic" }, stdio: ["ignore", "ignore", "ignore"] });`,
-			`const stop = await stopRetiredHolders(ledger, ${JSON.stringify(join(dir, "current.token"))});`,
+			"const stop = await stopRetiredHolders(ledger);",
 			"process.stdout.write(JSON.stringify({ stop, holder: holder.pid, pgid: Number(require('node:fs').readFileSync('/proc/self/stat', 'utf8').split(') ')[1].split(' ')[2]) }));",
 		].join("\n"),
 	);
@@ -1085,25 +1124,225 @@ test("a signal reaches only the process and the group the scan read", async () =
 	expect(await ended(second)).toBe(true);
 });
 
-test("a re-key returns only after the stop of the re-key before it", async () => {
+test("an overlapping re-key retires the first one's token file at once, and no stop starts before the first unregister", async () => {
 	setup();
-	const broker = fakeBroker(process.env.SECRETSD_SOCK as string);
+	let retiredName = "";
+	let releaseUnregister: (() => void) | undefined;
+	const held = Promise.withResolvers<void>();
+	const broker = fakeBroker(process.env.SECRETSD_SOCK as string, (line, reply) => {
+		if (line !== `UNREGISTER\tsession=${retiredName}`) return defaultRespond(line);
+		releaseUnregister = () => reply("OK\n");
+		held.resolve();
+	});
 	const owner = await mountSession("session-a");
+	const first = currentAnchor();
+	retiredName = first.registrationName;
+	const server = spawnFixture({ SECRETSD_SESSION_TOKEN_FILE: first.state.tokenFile, HUMAN_FIXTURE_KEY: "synthetic" });
+	await childOf(server.pid);
+	// What each stop saw when it began.
+	const began: Array<{ retired: string[]; unregistered: boolean }> = [];
+	let unregistered = false;
+	humanTierGate.humanKeys = async () => {
+		began.push({ retired: [...first.holders.retired], unregistered });
+		return new Set(["HUMAN_FIXTURE_KEY"]);
+	};
+	const aToB = switchWithNotes(owner.handlers, "new", "session-b");
+	await held.promise;
+	const bToC = switchWithNotes(owner.handlers, "new", "session-c");
+	// The second re-key has registered session-c; its stop waits for the first's.
+	expect(await eventually(() => broker.received.some((line) => line.startsWith("REGISTER\t") && line.includes("\tsession=session-c_")))).toBe(true);
+	expect(began).toEqual([]);
+	expect(first.holders.retired.has(first.state.tokenFile)).toBe(true);
+	unregistered = true;
+	releaseUnregister?.();
+	await Promise.all([aToB, bToC]);
+	expect(began.length).toBeGreaterThan(0);
+	for (const stop of began) {
+		expect(stop.unregistered).toBe(true);
+		expect(stop.retired).toContain(first.state.tokenFile);
+	}
+	expect(await ended(server)).toBe(true);
+});
+
+test("however many re-keys overlap, one stop runs and one waits", async () => {
+	setup();
+	fakeBroker(process.env.SECRETSD_SOCK as string);
+	const owner = await mountSession("session-0");
 	const held = Promise.withResolvers<void>();
 	let lists = 0;
 	humanTierGate.humanKeys = async () => {
 		if (lists++ === 0) await held.promise;
 		return new Set(["HUMAN_FIXTURE_KEY"]);
 	};
-	const order: string[] = [];
-	const first = switchWithNotes(owner.handlers, "new", "session-b").then(() => order.push("a to b"));
+	const first = switchWithNotes(owner.handlers, "new", "session-1");
 	expect(await eventually(() => lists === 1)).toBe(true);
-	const second = switchWithNotes(owner.handlers, "new", "session-c").then(() => order.push("b to c"));
-	// The second re-key has registered session-c and waits on the first's stop.
-	expect(await eventually(() => broker.received.filter((line) => line.startsWith("REGISTER\t")).length === 3)).toBe(true);
+	const rest = [2, 3, 4, 5, 6].map((index) => switchWithNotes(owner.handlers, "new", `session-${index}`));
 	held.resolve();
-	await Promise.all([first, second]);
-	expect(order).toEqual(["a to b", "b to c"]);
+	await Promise.all([first, ...rest]);
+	expect(lists).toBe(2);
+	const anchor = currentAnchor();
+	expect(anchor.ownerSessionId).toBe("session-6");
+	expect(anchor.holders.retired.size).toBe(6);
+});
+
+test("a re-key returns within its limit while the stop goes on", async () => {
+	setup();
+	fakeBroker(process.env.SECRETSD_SOCK as string);
+	const owner = await mountSession("session-a");
+	const held = Promise.withResolvers<ReadonlySet<string>>();
+	humanTierGate.humanKeys = () => held.promise;
+	holderTimeouts.handlerMs = 200;
+	try {
+		const notes = await switchWithNotes(owner.handlers, "new", "session-b");
+		expect(notes).toEqual([
+			"secretsd: the stop of processes that may hold the previous session's keys did not end within 0.2 s; it goes on after this switch",
+		]);
+	} finally {
+		holderTimeouts.handlerMs = 25_000;
+		held.resolve(new Set());
+		await currentAnchor().holders.queue;
+	}
+});
+
+test("a group that holds a process the stop must not touch is not signalled whole", async () => {
+	const dir = root();
+	const retired = join(dir, "retired.token");
+	const current = join(dir, "current.token");
+	const holderTag = fixtureTag();
+	const currentTag = fixtureTag();
+	// A nested omp's process leads the group; under it run a holder of the
+	// retired identity and a process of the current one.
+	const leader = spawnFixture(
+		{ SECRETSD_SESSION_TOKEN_FILE: join(dir, "nested.token") },
+		{
+			script: [
+				`env SECRETSD_SESSION_TOKEN_FILE=${retired} HUMAN_FIXTURE_KEY=synthetic FIXTURE_TAG=${holderTag} sleep 300 &`,
+				`env SECRETSD_SESSION_TOKEN_FILE=${current} HUMAN_FIXTURE_KEY=synthetic FIXTURE_TAG=${currentTag} sleep 300 &`,
+				"wait",
+			].join("\n"),
+		},
+	);
+	const [holder] = await untilTagged(holderTag);
+	const [member] = await untilTagged(currentTag);
+	expect([rowOf(holder).pgid, rowOf(member).pgid]).toEqual([leader.pid, leader.pid]);
+	humanTierGate.humanKeys = async () => new Set(["HUMAN_FIXTURE_KEY"]);
+	const ledger = newHolderLedger();
+	ledger.retired.add(retired);
+
+	const stop = await stopRetiredHolders(ledger);
+
+	expect(stop.groups).toEqual([]);
+	expect(stop.processes).toEqual([holder]);
+	expect(running(holder)).toBe(false);
+	expect([running(leader.pid), running(member)]).toEqual([true, true]);
+});
+
+test("the first re-key waits for the list owner session start began", async () => {
+	setup();
+	fakeBroker(process.env.SECRETSD_SOCK as string);
+	const seed = Promise.withResolvers<ReadonlySet<string>>();
+	humanTierGate.humanKeys = () => seed.promise;
+	const owner = await mountSession("session-a");
+	// The list at the re-key names no key; the one session start began does.
+	humanTierGate.humanKeys = async () => new Set<string>();
+	const server = spawnFixture({ SECRETSD_SESSION_TOKEN_FILE: currentAnchor().state.tokenFile, HUMAN_FIXTURE_KEY: "synthetic" });
+	await childOf(server.pid);
+	const switched = switchWithNotes(owner.handlers, "new", "session-b");
+	// A negative check, so a bounded wait: longer than a stop that did not wait
+	// for the list takes, shorter than the list's limit.
+	expect(await Promise.race([switched.then(() => "returned"), Bun.sleep(2_000).then(() => "waiting")])).toBe("waiting");
+	seed.resolve(new Set(["HUMAN_FIXTURE_KEY"]));
+	await switched;
+	expect(await ended(server)).toBe(true);
+});
+
+test("a notice names only the signals the kernel accepted", async () => {
+	setup();
+	fakeBroker(process.env.SECRETSD_SOCK as string);
+	humanTierGate.humanKeys = async () => new Set(["HUMAN_FIXTURE_KEY"]);
+	const owner = await mountSession("session-a");
+	const server = spawnFixture({ SECRETSD_SESSION_TOKEN_FILE: currentAnchor().state.tokenFile, HUMAN_FIXTURE_KEY: "synthetic" }, { script: "exec sleep 300" });
+	const kill = process.kill;
+	const denied: string[] = [];
+	process.kill = ((pid: number, signal?: NodeJS.Signals | number) => {
+		if (Math.abs(pid) === server.pid) {
+			denied.push(String(signal));
+			throw new Error("synthetic EPERM");
+		}
+		return kill.call(process, pid, signal);
+	}) as typeof process.kill;
+	let notes: string[];
+	try {
+		notes = await switchWithNotes(owner.handlers, "new", "session-b");
+	} finally {
+		process.kill = kill;
+	}
+	expect(denied).toEqual(["SIGTERM", "SIGTERM", "SIGKILL", "SIGKILL"]);
+	expect(running(server.pid)).toBe(true);
+	expect(notes).toEqual([
+		`secretsd: pid ${server.pid} still runs and may still hold the previous session's keys. omp starts an MCP server it ran again under this session, which needs its own grant for each such key.`,
+	]);
+});
+
+test("a daemon of a holder, reparented out of omp's tree, stops by its token file", async () => {
+	setup();
+	fakeBroker(process.env.SECRETSD_SOCK as string);
+	humanTierGate.humanKeys = async () => new Set(["HUMAN_FIXTURE_KEY"]);
+	const owner = await mountSession("session-a");
+	const tag = fixtureTag();
+	const launcher = spawnFixture(
+		{ SECRETSD_SESSION_TOKEN_FILE: currentAnchor().state.tokenFile, HUMAN_FIXTURE_KEY: "synthetic", FIXTURE_TAG: tag },
+		{ script: `setsid sh -c "exec sleep 300" &` },
+	);
+	expect(await ended(launcher)).toBe(true);
+	const [daemon] = await untilTagged(tag);
+	expect(rowOf(daemon).ppid).not.toBe(process.pid);
+
+	await switchWithNotes(owner.handlers, "new", "session-b");
+
+	expect(tagged(tag)).toEqual([]);
+});
+
+test("without /proc/<pid>/task/<tid>/children the re-key warns and stops nothing", async () => {
+	setup();
+	fakeBroker(process.env.SECRETSD_SOCK as string);
+	humanTierGate.humanKeys = async () => new Set(["HUMAN_FIXTURE_KEY"]);
+	const owner = await mountSession("session-a");
+	const server = spawnFixture({ SECRETSD_SESSION_TOKEN_FILE: currentAnchor().state.tokenFile, HUMAN_FIXTURE_KEY: "synthetic" });
+	const exists = fs.existsSync;
+	const hidden = `/proc/${process.pid}/task/${process.pid}/children`;
+	const spy = spyOn(fs, "existsSync").mockImplementation((path) => String(path) !== hidden && exists(path));
+	let notes: string[];
+	try {
+		notes = await switchWithNotes(owner.handlers, "new", "session-b");
+	} finally {
+		spy.mockRestore();
+	}
+	expect(running(server.pid)).toBe(true);
+	expect(notes).toEqual([
+		"secretsd: could not look for processes that still hold keys the previous session's grants released (Error: this kernel has no /proc/<pid>/task/<tid>/children, which the stop needs to find omp's processes); an MCP server that session started may still answer from them",
+	]);
+});
+
+test("a `secrets list` past its limit ends with each process under it", async () => {
+	const bin = root();
+	const tag = fixtureTag();
+	const command = join(bin, "secrets");
+	// The stub's child holds the output pipes; killing only the stub leaves them open.
+	writeFileSync(command, `#!/bin/sh\nFIXTURE_TAG=${tag} sleep 120 &\nwait\n`);
+	chmodSync(command, 0o700);
+	const path = process.env.PATH;
+	process.env.PATH = `${bin}:/usr/bin:/bin`;
+	holderTimeouts.listMs = 500;
+	try {
+		const listing = defaultHumanTierGate.humanKeys();
+		await untilTagged(tag);
+		expect(await listing).toEqual({ error: "Error: secrets list did not finish within 500 ms" });
+		expect(await eventually(() => tagged(tag).length === 0)).toBe(true);
+	} finally {
+		process.env.PATH = path;
+		holderTimeouts.listMs = 5_000;
+	}
 });
 
 test("a holder that ignores SIGTERM is killed", async () => {
@@ -1146,10 +1385,10 @@ test("when `secrets list` fails and no list named a key, only this omp's process
 	expect(await ended(keyless)).toBe(true);
 	expect(running(otherIdentity.pid)).toBe(true);
 	expect(running(orphan)).toBe(true);
-	expect(notes).toHaveLength(1);
+	expect(notes).toHaveLength(2);
 	expect(notes[0]).toContain("sops: cannot decrypt secrets.env");
-	expect(notes[0]).toContain(`group ${keyless.pid}`);
-	expect(notes[0]).not.toContain(`${orphan}`);
+	expect(notes[1]).toContain(`group ${keyless.pid}`);
+	expect(notes.join("\n")).not.toContain(`${orphan}`);
 });
 
 test("a subagent's session change stops nothing", async () => {

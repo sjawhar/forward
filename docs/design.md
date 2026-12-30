@@ -407,20 +407,44 @@ request → pending → decrypting → granted ──(session end | lock | its o
 - A grant cannot take back a value a process already read. So in omp on
   Linux, when the owner's session ID changes (`/new`, `/resume`, `/fork`),
   the extension registers the next identity, then signals the processes that
-  may hold a human-tier key from a retired identity. It looks only at
-  processes omp started: its descendants, and any process whose environment
-  names a token file this tree gave up. Among those, a holder has a variable
-  named like a human-tier key (every name a `secrets list` in that omp
-  process reported), or is a descendant whose environment it cannot read. If
-  no list ever named a key, every descendant naming a retired token file is a
-  holder. A holder in a process group the tree made (an MCP stdio server's)
-  stops with the whole group, never omp's own group; any other holder stops
-  with its descendants. SIGTERM, then SIGKILL after one second to whatever is
-  left, including processes forked meanwhile. Each re-key waits for the stop
-  before it. omp starts a stopped MCP server again under the next identity,
-  and that start needs the next session's own grant. Processes holding only
-  agent-tier keys keep running. Without `/proc` nothing stops and the
-  extension warns. `secrets lock` does not stop holders.
+  may hold a human-tier key from a retired identity.
+  - Scope: processes omp started. That is its descendants, found through
+    `/proc/<pid>/task/<tid>/children`, and any process, in the tree or not,
+    whose initial environment names a token file this tree gave up. Only
+    this tree minted those paths (each has a random suffix), so such a
+    process inherited the tree's environment, for example a daemon that an
+    MCP server started.
+  - Holders: in that scope, a process with a variable named like a
+    human-tier key, or a descendant of the same uid whose environment
+    cannot be read. The names are every name a `secrets list` in that omp
+    process reported; the stop waits up to five seconds for the list that
+    session start began. If the lists named no key, nothing stops. If no
+    list named a key and the latest list failed, every descendant that
+    names a retired token file is a holder too.
+  - Never signalled: a descendant that names a token file the tree has not
+    retired (the current one, or a nested omp's), and omp's own process
+    group.
+  - A holder in a process group the tree made (an MCP stdio server's)
+    stops with the whole group, unless the group also holds a process that
+    is never signalled. Any other holder stops with its descendants.
+  - SIGTERM, then SIGKILL after one second to whatever is left, including
+    processes forked meanwhile and new processes that name a retired token
+    file. A notice names only the signals the kernel accepted, and each
+    process still running after SIGKILL.
+  - Re-keys that overlap share stops: one runs and one waits, and each
+    covers every token file retired so far. A re-key waits for its stop at
+    most 25 seconds (omp gives a handler 30); the stop goes on after that.
+  - omp starts again only the MCP servers it ran. They start under the next
+    identity, so each needs the next session's own grant. Other stopped
+    processes stay stopped. Processes holding only agent-tier keys keep
+    running.
+  - Without `/proc/<pid>/task/<tid>/children` (`CONFIG_PROC_CHILDREN`)
+    nothing stops and the extension warns.
+  - The stop cannot take a key from a process that means to keep it: a
+    process that read a key can copy it anywhere. One that, on SIGTERM,
+    starts a process in a new session with no token file in its
+    environment, then exits before the stop looks again, leaves that
+    process running. `secrets lock` does not stop holders.
 - `/restart` replaces the omp image in the same PID, leaving the registered
   holder alive. If shutdown gets no reply within one second and the broker
   never applies `UNREGISTER`, processes in that tree that read the old token
