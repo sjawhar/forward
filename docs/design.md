@@ -472,8 +472,11 @@ request → pending → decrypting → granted ──(session end | lock | its o
     parent, a listing of a process's children can leave one out when
     another child exits during the read (proc_tid_children(5)), and the
     process above it can change to the retired identity. A process read
-    naming the retired identity again is no longer recorded, so a child it
-    starts after that change does not count as under it.
+    naming such a token file, then a retired one or none, is no longer
+    recorded: it keeps what the stop found under it before, but a child it
+    starts after that change counts as under one only for the processes
+    above it. A process the stop ends whose last read named such a token
+    file is read again before each look judges what runs under it.
   - A read of `/proc` that fails without saying the process is gone or
     cannot be read by this uid (out of file descriptors, for example) is
     tried three times, 100 ms apart. The reads of the environment and

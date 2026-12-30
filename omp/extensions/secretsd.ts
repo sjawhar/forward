@@ -716,11 +716,15 @@ export function signalSame(row: ProcessRow, signal: NodeJS.Signals): boolean {
 /// process under. A process whose recorded parent names one, or is recorded
 /// so in turn, counts as under one; so does each process the walk finds
 /// under one, and each process it found so stays so until it ends, also
-/// when its parent changes identity or exits. A process that changed to a
-/// retired identity no longer counts for a child it starts. A signal that
-/// ends a process moves what runs under it to another parent, and a listing
-/// of a process's children can leave one out: "Exiting children may cause
-/// non-exiting children to be omitted from the list" (proc_tid_children(5)).
+/// when its parent changes identity or exits. A process read naming such a
+/// token file, then a retired one or none, keeps what was found under it
+/// before; a child it starts later counts as under one only for the
+/// processes above it. A process the stop ends whose last read named such a
+/// token file is read again before each look judges what runs under it. A
+/// signal that ends a process moves what runs under it to another parent,
+/// and a listing of a process's children can leave one out: "Exiting
+/// children may cause non-exiting children to be omitted from the list"
+/// (proc_tid_children(5)).
 ///
 /// The first look reads each process the listing of `/proc` or the walk down
 /// omp's tree shows: the two run at once, so a process may show in only one.
@@ -791,28 +795,37 @@ export async function stopRetiredHolders(ledger: HolderLedger, retired: Readonly
 	const holdsKey = (environ: string[]) => environ.some((entry) => ledger.humanKeys.has(entry.slice(0, Math.max(entry.indexOf("="), 0))));
 	// Each process whose latest read the stop checked named a token file not
 	// retired, by `${pid}:${start}`. A process can exec under another
-	// identity, so a later read naming a retired one takes it out.
+	// identity, so a later read that names a retired token file, or none,
+	// takes it out.
 	const foreign = new Set<string>();
 	// Each process the stop found under one in `foreign`, or under one it
 	// found so, by `${pid}:${start}`. It stays so until it ends.
 	const spared = new Set<string>();
+	// Each process taken out of `foreign` so, by `${pid}:${start}`. It and
+	// what the stop found under it before stay in `spared`, but a child it
+	// starts later counts as under one in `foreign` only for the processes
+	// above it.
+	const changed = new Set<string>();
 	// The parent the stop last read each process under, both by
 	// `${pid}:${start}`.
 	const parentOf = new Map<string, string>();
-	// Whether `key` is in `spared`, or a parent the stop read it under is in
-	// `foreign` or `spared`, or is found so in turn. A pid reused between two
-	// reads could close a loop of parents, so each parent counts once.
-	const recordedUnder = (key: string) => {
-		const passed = new Set<string>();
-		for (let at = key; !spared.has(at); ) {
-			const parent = parentOf.get(at);
-			if (parent === undefined || passed.has(parent)) return false;
-			if (foreign.has(parent)) return true;
-			passed.add(parent);
-			at = parent;
+	// Whether `key` keeps the stop from a child it starts, by its own record:
+	// it is in `foreign`, or in `spared` and not in `changed`.
+	const shields = (key: string) => foreign.has(key) || (spared.has(key) && !changed.has(key));
+	// Whether a parent the stop read `key` under, or one above it in turn,
+	// `shields` it. A pid reused between two reads could close a loop of
+	// parents, so each counts once.
+	const shieldedAbove = (key: string) => {
+		const passed = new Set([key]);
+		for (let at = parentOf.get(key); at !== undefined && !passed.has(at); at = parentOf.get(at)) {
+			if (shields(at)) return true;
+			passed.add(at);
 		}
-		return true;
+		return false;
 	};
+	// Whether `key` runs under one the stop must not touch, as the record
+	// shows.
+	const recordedUnder = (key: string) => spared.has(key) || shieldedAbove(key);
 	// Records the parent of each of `rows` that `rows` or `tops` holds. A
 	// process that moved to another parent stays under what it was under.
 	const observe = (rows: ReadonlyMap<number, ProcessRow>, tops: ReadonlyMap<number, ProcessRow>) => {
@@ -824,16 +837,18 @@ export async function stopRetiredHolders(ledger: HolderLedger, retired: Readonly
 		}
 	};
 	// Records what a read of `row`'s environment, checked to be `row`'s, shows
-	// of its identity. Once it names a retired token file, `row` no longer
-	// keeps the stop from a child it starts; each process found under it
-	// before stays so.
+	// of its identity: one that names a token file not retired puts `row` in
+	// `foreign`; a later one that names a retired token file, or none, moves
+	// it to `changed`, once each process the record shows under one the stop
+	// must not touch is in `spared`.
 	const note = (row: ProcessRow, environ: string[]) => {
+		const key = keyOf(row);
 		const marker = markerOf(environ);
-		if (marker === undefined) return;
-		if (!retired.has(marker)) foreign.add(keyOf(row));
-		else if (foreign.has(keyOf(row))) {
-			for (const key of parentOf.keys()) if (recordedUnder(key)) spared.add(key);
-			foreign.delete(keyOf(row));
+		if (marker !== undefined && !retired.has(marker)) foreign.add(key);
+		else if (foreign.has(key)) {
+			for (const recorded of parentOf.keys()) if (recordedUnder(recorded)) spared.add(recorded);
+			foreign.delete(key);
+			changed.add(key);
 		}
 	};
 	// `readEnviron`, recorded.
@@ -904,7 +919,7 @@ export async function stopRetiredHolders(ledger: HolderLedger, retired: Readonly
 				const environ = above && (await environOf(above));
 				const again = above && (await readRow(below.pid));
 				if (!above || environ === "gone" || again?.start !== below.start || again.ppid !== above.pid) break;
-				if (foreign.has(keyOf(above)) || recordedUnder(keyOf(above))) {
+				if (shields(keyOf(above)) || shieldedAbove(keyOf(above))) {
 					spared.add(keyOf(row));
 					return true;
 				}
@@ -920,7 +935,7 @@ export async function stopRetiredHolders(ledger: HolderLedger, retired: Readonly
 	// /proc skips its pid. Read in an earlier look, it is taken if it ran under
 	// a process the stop ends, names a retired token file, or holds a
 	// human-tier key (its first read then named one). One naming a token file
-	// not retired is never taken.
+	// not retired is never taken, and that read is not one of the two.
 	const sight = async (row: ProcessRow, under: boolean): Promise<ProcessRow | undefined> => {
 		const key = keyOf(row);
 		const first = pending.get(key);
@@ -939,10 +954,11 @@ export async function stopRetiredHolders(ledger: HolderLedger, retired: Readonly
 	};
 	// What runs under `tops` that the stop takes now. A process under one it
 	// does not take is read too: `send` keeps it only for what it shows itself.
-	// Their parents are recorded after the reads, so a parent that changed to
-	// the retired identity before them counts as it is now for a child the
-	// listing showed under it.
+	// Each top in `foreign` is read again first, and the parents are recorded
+	// after the reads, so a process that changed to the retired identity
+	// before them counts as it is now for a child the listing showed under it.
 	const under = async (tops: ReadonlyMap<number, ProcessRow>) => {
+		for (const top of tops.values()) if (foreign.has(keyOf(top))) await environOf(top);
 		const found = new Map<number, ProcessRow>();
 		const rows = await descendantRows([...tops.keys()]);
 		for (const [pid, row] of rows) {
@@ -985,10 +1001,6 @@ export async function stopRetiredHolders(ledger: HolderLedger, retired: Readonly
 						if (above) observe(await descendantRows([row.pid]), new Map([[row.pid, row]]));
 					}
 					const environ = readEnvironNow(row.pid);
-					// Recorded once its start shows the read was `row`'s: a process
-					// that changed to another identity keeps what runs under it
-					// from the stop after it ends.
-					if (Array.isArray(environ) && readRowNow(row.pid)?.start === row.start) note(row, environ);
 					const marker = Array.isArray(environ) ? markerOf(environ) : undefined;
 					// What it shows itself: a human-tier key; in the fallback, a
 					// retired token file; an unreadable environment, this uid.
@@ -997,6 +1009,11 @@ export async function stopRetiredHolders(ledger: HolderLedger, retired: Readonly
 						: environ === "unreadable" && realUidNow(row.pid) === uid;
 					const takes = environ !== "gone" && (marker === undefined || retired.has(marker)) && (shows || (above === undefined ? undefined : !above));
 					if (takes && signalSame(row, signal)) signalled.add(row.pid);
+					// Recorded after the signal, so that the record's work adds
+					// nothing between the read and the signal, once its start shows
+					// the read was `row`'s: a process that changed to another
+					// identity keeps what runs under it from the stop after it ends.
+					if (Array.isArray(environ) && readRowNow(row.pid)?.start === row.start) note(row, environ);
 					return takes;
 				});
 			} catch {
