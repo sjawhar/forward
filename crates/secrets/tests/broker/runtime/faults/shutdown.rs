@@ -185,7 +185,7 @@ fn fatal_accept_exits_with_writable_or_full_stderr() {
             let mut stderr = String::new();
             fixture.stderr.read_to_string(&mut stderr).unwrap();
             assert!(
-                stderr.contains("secretsd exited") && stderr.contains("Too many open files"),
+                stderr.contains("secretsd exited") && stderr.contains("Input/output error"),
                 "{stderr}"
             );
         }

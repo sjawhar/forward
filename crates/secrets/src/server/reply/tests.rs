@@ -1,28 +1,29 @@
 use std::io::{Read, Write};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+use zeroize::Zeroizing;
 
 use super::*;
+use crate::capability::Capability;
+use crate::grants::RegistrationId;
+use crate::receipts::ReceiptCandidate;
 use crate::server::registration_tests::{command, fixture, install};
 
 mod boundaries;
 mod delivery;
 mod guards;
+mod hooks;
 mod metadata;
 pub(super) mod terminal;
 mod terminal_retirement;
 
+use hooks::SEND_HOOK;
+pub(super) use hooks::{after_reserve, send_hook};
+pub(in crate::server) use hooks::{on_reserved, on_send};
+
 const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-
-type SendHook = Box<dyn FnOnce(&UnixStream, &[IoSlice<'_>]) -> io::Result<usize>>;
-thread_local! { static SEND_HOOK: std::cell::RefCell<Option<SendHook>> = const { std::cell::RefCell::new(None) }; }
-
-pub(super) fn send_hook(stream: &UnixStream, slices: &[IoSlice<'_>]) -> Option<io::Result<usize>> {
-    SEND_HOOK
-        .with(|slot| slot.take())
-        .map(|hook| hook(stream, slices))
-}
 
 fn deliver_to_client(shared: &Shared, outcome: Outcome) -> (String, io::Result<()>) {
     let (server, mut client) = UnixStream::pair().unwrap();

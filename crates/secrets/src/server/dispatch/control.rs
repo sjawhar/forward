@@ -19,7 +19,11 @@ fn refused(
             caller_pid = ?caller,
             "refused a registration whose token is already bound to another session"
         ),
-        Refusal::NewerRegistration | Refusal::Capacity => {}
+        Refusal::NewerRegistration
+        | Refusal::Capacity
+        | Refusal::LegacyCapacity
+        | Refusal::LeasedRegistration
+        | Refusal::Occupied => {}
         Refusal::ForeignClaim { holder_pid } => tracing::warn!(
             operation,
             untrusted_registered_session = ?sanitize_audit_value(session),

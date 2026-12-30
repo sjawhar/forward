@@ -68,7 +68,7 @@ pub(super) fn resolve_access(
     if state.registry.by_id(id).is_none() {
         return Err(ErrCode::UnknownToken);
     }
-    if !root.is_running() || !caller.is_running() {
+    if !state.registry.active(id) || !caller.is_running() {
         return Err(ErrCode::ForeignCaller);
     }
     state.registry.learn_agent_tty(access.tty.as_deref());

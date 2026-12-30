@@ -2,6 +2,7 @@ use std::fmt;
 
 use super::Shared;
 use super::approval::{GrantAction, dispatch_access};
+use super::lease::LEASE_VERSION;
 use super::reply::{GrantReply, MintReply, RedeemReply};
 use crate::grants::{RegistrationId, ScopeKind};
 use crate::proto::{ErrCode, PROTOCOL_VERSION, Request};
@@ -17,7 +18,7 @@ use control::{deny, lock, register, unregister};
 
 pub(super) enum Outcome {
     Ok,
-    Hello,
+    Hello(u32),
     Grant(GrantReply),
     Mint(MintReply),
     Redeem(RedeemReply),
@@ -28,7 +29,7 @@ impl fmt::Debug for Outcome {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Ok => formatter.write_str("Ok"),
-            Self::Hello => formatter.write_str("Hello"),
+            Self::Hello(version) => formatter.debug_tuple("Hello").field(version).finish(),
             Self::Grant(_) => formatter.write_str("Grant"),
             Self::Mint(_) => formatter.write_str("Mint(<redacted>)"),
             Self::Redeem(_) => formatter.write_str("Redeem(<redacted>)"),
@@ -69,11 +70,13 @@ pub(super) fn dispatch(
     stamp: RegistrationId,
 ) -> Decision {
     match request {
-        Request::Hello { version } => Decision::new(if version == PROTOCOL_VERSION {
-            Outcome::Hello
-        } else {
-            Outcome::Failed(ErrCode::VersionMismatch, "unsupported protocol version")
-        }),
+        Request::Hello { version } => {
+            Decision::new(if matches!(version, PROTOCOL_VERSION | LEASE_VERSION) {
+                Outcome::Hello(version)
+            } else {
+                Outcome::Failed(ErrCode::VersionMismatch, "unsupported protocol version")
+            })
+        }
         Request::Register {
             token_hex,
             session,

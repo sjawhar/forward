@@ -17,6 +17,12 @@ pub enum Refusal {
     NewerRegistration,
     /// Every registration identity has been allocated.
     Capacity,
+    /// Legacy registration table is full.
+    LegacyCapacity,
+    /// Legacy mutation matched a registration held by a lease stream.
+    LeasedRegistration,
+    /// At least one credential of a lease opener is already registered.
+    Occupied,
     /// The caller was not shown to be the process that registered this
     /// session or one of its descendants, and the holder was not shown to be
     /// gone, so the caller may neither displace nor remove the registration.
@@ -37,9 +43,11 @@ impl Refusal {
     #[must_use]
     pub const fn code(self) -> ErrCode {
         match self {
-            Self::TokenBoundElsewhere => ErrCode::BadRequest,
             Self::NewerRegistration => ErrCode::Denied,
-            Self::Capacity => ErrCode::Internal,
+            Self::Capacity | Self::LegacyCapacity => ErrCode::Internal,
+            Self::TokenBoundElsewhere | Self::LeasedRegistration | Self::Occupied => {
+                ErrCode::BadRequest
+            }
             Self::ForeignClaim { .. } => ErrCode::ForeignCaller,
         }
     }
@@ -56,6 +64,9 @@ impl Refusal {
             }
             Self::NewerRegistration => "registration changed after the connection was accepted",
             Self::Capacity => "registration identity space exhausted",
+            Self::LegacyCapacity => "legacy registration capacity reached",
+            Self::LeasedRegistration => "registration is held by a lease",
+            Self::Occupied => "lease credentials already registered",
             Self::ForeignClaim { .. } => {
                 "the caller was not shown to be this session's registered process or one of its descendants; use a session identifier of your own, or send this from that process or one of its descendants"
             }

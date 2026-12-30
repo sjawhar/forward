@@ -18,6 +18,12 @@ impl<T> Clone for Submitter<T> {
     }
 }
 
+#[cfg(test)]
+pub(super) fn test_channel<T>(capacity: usize) -> (Submitter<T>, mpsc::Receiver<T>) {
+    let (sender, receiver) = mpsc::sync_channel(capacity);
+    (Submitter(sender), receiver)
+}
+
 impl<T> Submitter<T> {
     pub(super) fn try_submit(&self, work: T) -> Result<(), TrySendError<T>> {
         self.0.try_send(work)

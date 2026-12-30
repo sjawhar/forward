@@ -133,6 +133,12 @@ fn sops_transport_failures_cannot_exhaust_terminal_validation_workers() {
         }
         replies.extend(batch.iter_mut().map(line));
     }
+    assert!(
+        replies
+            .iter()
+            .all(|reply| reply.starts_with("ERR\tYUBIKEY_UNREACHABLE\t")),
+        "failed transport replies: {replies:?}"
+    );
     let log = root.join("decrypt-count");
     assert_eq!(std::fs::read_to_string(&log).unwrap(), "FIRST\n".repeat(16));
     assert_eq!(
@@ -156,11 +162,5 @@ fn sops_transport_failures_cannot_exhaust_terminal_validation_workers() {
     );
     assert!(!root.join("stat-release").exists());
     assert!(!root.join("stat-entered").exists());
-    assert!(
-        replies
-            .iter()
-            .all(|reply| reply.starts_with("ERR\tYUBIKEY_UNREACHABLE\t")),
-        "{replies:?}"
-    );
     drop(terminals);
 }

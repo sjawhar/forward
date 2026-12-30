@@ -1,16 +1,10 @@
-use std::os::fd::AsFd;
 use std::os::unix::net::UnixListener;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 
-use nix::errno::Errno;
-use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
-
-use super::admission::{
-    Admitted, ConnectionLane, accept_stamped, ready_request_lane, reject_complete_connection,
-};
-use super::connection::handle_admitted;
+use super::admission::{self, Lanes};
+use super::connection::{ShortConnection, handle_short};
 use super::pool::{self, Submitter};
 use super::reply::metadata;
 use super::{
@@ -26,13 +20,11 @@ fn start_connection_workers(
     workers: usize,
     depth: usize,
     metadata_writer: &metadata::Writer,
-) -> Submitter<Admitted> {
+) -> Submitter<ShortConnection> {
     let shared = Arc::clone(shared);
     let metadata_writer = metadata_writer.clone();
-    pool::spawn(workers, depth, move |admitted: Admitted| {
-        #[cfg(test)]
-        super::tests::hold_silent_connection(&admitted.stream);
-        if let Err(error) = handle_admitted(admitted, &shared, &metadata_writer) {
+    pool::spawn(workers, depth, move |connection| {
+        if let Err(error) = handle_short(connection, &shared, &metadata_writer) {
             tracing::warn!(%error, "client connection failed");
         }
     })
@@ -58,6 +50,9 @@ pub(super) fn serve_with_sweep(
     listener.set_nonblocking(true)?;
     let (sender, receiver) = mpsc::sync_channel(1);
     let mut state = State::new(config)?;
+    let (legacy_limit, lease_limit) = admission::registration_limits()?;
+    state.registry.set_legacy_limit(legacy_limit);
+    tracing::info!(legacy_limit, lease_limit, "registration capacity");
     state.authority_changed = Some(sender);
     state.reply_lookups = Some(grant_liveness::LookupPool::start());
     let shared = Arc::new((Mutex::new(state), Condvar::new()));
@@ -79,70 +74,20 @@ pub(super) fn serve_with_sweep(
         SUBSCRIPTION_CONNECTION_WORKERS,
         SUBSCRIPTION_CONNECTION_QUEUE_DEPTH,
     );
-    let stop_requested = || stop.is_some_and(|flag| flag.load(Ordering::Relaxed));
-    let poll_timeout = if stop.is_some() {
-        PollTimeout::from(100_u16)
-    } else {
-        PollTimeout::NONE
+    let lanes = Lanes {
+        main: main_sender,
+        fast: fast_sender,
+        control: control_sender,
+        subscription: subscription_sender,
     };
-    let result = loop {
-        if stop_requested() {
-            break Ok(());
-        }
-        let mut fds = [PollFd::new(listener.as_fd(), PollFlags::POLLIN)];
-        match poll(&mut fds, poll_timeout) {
-            Ok(0) | Err(Errno::EINTR) => continue,
-            Ok(_) => {}
-            Err(error) => break Err(error.into()),
-        }
-        if stop_requested() {
-            break Ok(());
-        }
-        let admitted = match accept_stamped(&listener, &shared) {
-            Ok(admitted) => admitted,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
-                ) =>
-            {
-                continue;
-            }
-            Err(error) => break Err(error),
-        };
-        #[cfg(test)]
-        super::tests::metadata::before_peek(&admitted.stream);
-        match ready_request_lane(&admitted.stream) {
-            Ok(lane) => {
-                #[cfg(test)]
-                super::tests::metadata::routed(lane);
-                let result = match lane {
-                    Some(ConnectionLane::Main) | None => main_sender.try_submit(admitted),
-                    Some(ConnectionLane::Fast) => fast_sender.try_submit(admitted),
-                    Some(ConnectionLane::Control) => control_sender.try_submit(admitted),
-                    Some(ConnectionLane::Subscription) => subscription_sender.try_submit(admitted),
-                };
-                match result {
-                    Ok(()) => {}
-                    Err(mpsc::TrySendError::Full(admitted)) => {
-                        if lane.is_some()
-                            && let Err(error) = reject_complete_connection(&admitted.stream)
-                        {
-                            tracing::warn!(%error, "connection capacity rejection failed");
-                        }
-                        tracing::warn!(?lane, "connection rejected at capacity");
-                    }
-                    Err(mpsc::TrySendError::Disconnected(_)) => {
-                        break Err(std::io::Error::other("connection worker pool stopped"));
-                    }
-                }
-            }
-            Err(error) => {
-                tracing::warn!(%error, "connection request check failed");
-            }
-        }
-    };
-    drop(listener);
+    let result = admission::run(
+        listener,
+        &lanes,
+        &shared,
+        stop,
+        lease_limit,
+        &metadata_writer,
+    );
     let cleaned_up = stop_hardware(&shared, &metadata_writer);
     metadata_writer.wait_idle();
     if result.is_err()
@@ -156,11 +101,7 @@ pub(super) fn serve_with_sweep(
 fn stop_hardware(shared: &Shared, metadata_writer: &metadata::Writer) -> std::io::Result<()> {
     let (mutex, wake) = &**shared;
     // Reply delivery and its audit record hold this same lock.
-    {
-        let mut state = lock_state(mutex);
-        metadata_writer.close();
-        state.stopping = true;
-    }
+    lock_state(mutex).commit_stop(metadata_writer);
     wake.notify_all();
     let mut state = wake
         .wait_timeout_while(lock_state(mutex), CONNECTION_READ_TIMEOUT, |state| {

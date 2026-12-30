@@ -1,20 +1,38 @@
+#[cfg(test)]
 use std::io::Read;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 
-use containment::uid::same_user;
+use nix::sys::socket::UnixCredentials;
+#[cfg(test)]
 use nix::sys::socket::getsockopt;
+#[cfg(test)]
 use nix::sys::socket::sockopt::PeerCredentials;
-use nix::unistd::geteuid;
+#[cfg(test)]
 use zeroize::Zeroizing;
 
+#[cfg(test)]
 use super::admission::Admitted;
 use super::dispatch::{dispatch, request_key};
 use super::reply::metadata;
-use super::{CONNECTION_READ_TIMEOUT, Shared, lock_state, reply};
+use super::{Shared, lock_state, reply};
 use crate::audit::sanitize_audit_value;
 use crate::grants::{RegistrationId, SessionToken};
-use crate::proto::{ErrCode, MAX_FRAME_BYTES, Request, parse_request};
+use crate::proto::Request;
+#[cfg(test)]
+use crate::proto::{MAX_FRAME_BYTES, parse_request};
+
+pub(super) struct Identified {
+    pub(super) credentials: UnixCredentials,
+    pub(super) caller: crate::peer::PeerIdentity,
+}
+
+pub(super) struct ShortConnection {
+    pub(super) stream: UnixStream,
+    pub(super) stamp: RegistrationId,
+    pub(super) peer: Identified,
+    pub(super) request: Request,
+}
 
 #[derive(Debug)]
 pub(super) struct AuditContext {
@@ -78,6 +96,7 @@ pub(super) fn audit_context(
     audit
 }
 
+#[cfg(test)]
 pub(super) fn read_frame(stream: &mut UnixStream) -> std::io::Result<Zeroizing<Vec<u8>>> {
     let mut read_buffer = Zeroizing::new(vec![0_u8; MAX_FRAME_BYTES + 1]);
     let mut frame = Zeroizing::new(Vec::with_capacity(MAX_FRAME_BYTES + 1));
@@ -111,66 +130,81 @@ pub(super) fn read_frame(stream: &mut UnixStream) -> std::io::Result<Zeroizing<V
 #[cfg(test)]
 pub(super) fn handle(stream: UnixStream, shared: &Shared) -> std::io::Result<()> {
     let stamp = lock_state(&shared.0).registry.watermark();
-    handle_admitted_for_test(Admitted { stream, stamp }, shared)
+    handle_admitted(
+        Admitted {
+            stream,
+            stamp,
+            accepted_at: std::time::Instant::now(),
+        },
+        shared,
+    )
 }
 
 #[cfg(test)]
-pub(super) fn handle_admitted_for_test(admitted: Admitted, shared: &Shared) -> std::io::Result<()> {
-    static WRITER: std::sync::LazyLock<metadata::Writer> =
-        std::sync::LazyLock::new(metadata::Writer::start);
-    handle_admitted(admitted, shared, &WRITER)
+pub(super) fn handle_admitted(
+    Admitted {
+        mut stream, stamp, ..
+    }: Admitted,
+    shared: &Shared,
+) -> std::io::Result<()> {
+    let credentials = getsockopt(&stream, PeerCredentials)?;
+    let caller = crate::peer::identify(&stream)
+        .map_err(|_| std::io::Error::other("test peer not identified"))?;
+    let frame = read_frame(&mut stream)?;
+    let request = frame
+        .strip_suffix(b"\n")
+        .and_then(|line| parse_request(line).ok())
+        .ok_or_else(|| std::io::Error::other("invalid test frame"))?;
+    handle_short_for_test(
+        ShortConnection {
+            stream,
+            stamp,
+            peer: Identified {
+                credentials,
+                caller,
+            },
+            request,
+        },
+        shared,
+    )
 }
 
-pub(super) fn handle_admitted(
-    Admitted { mut stream, stamp }: Admitted,
+#[cfg(test)]
+pub(super) fn handle_short_for_test(
+    connection: ShortConnection,
+    shared: &Shared,
+) -> std::io::Result<()> {
+    static WRITER: std::sync::LazyLock<metadata::Writer> =
+        std::sync::LazyLock::new(metadata::Writer::start);
+    handle_short(connection, shared, &WRITER)
+}
+
+pub(super) fn handle_short(
+    ShortConnection {
+        stream,
+        stamp,
+        peer: Identified {
+            credentials,
+            caller,
+        },
+        request,
+    }: ShortConnection,
     shared: &Shared,
     metadata_writer: &metadata::Writer,
 ) -> std::io::Result<()> {
-    stream.set_read_timeout(Some(CONNECTION_READ_TIMEOUT))?;
-    let peer = getsockopt(&stream, PeerCredentials).map_err(std::io::Error::other)?;
-    if !same_user(peer.uid(), geteuid().as_raw()) {
-        tracing::warn!(peer_uid = peer.uid(), "connection rejected for foreign uid");
-        return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
-    }
-    let peer_pid = peer.pid();
-    // Pin the caller before reading the frame so later ancestry checks can
-    // reject a caller whose numeric PID was recycled.
-    let caller = crate::peer::identify(&stream).map_err(|_| {
-        std::io::Error::other("peer identity unavailable; refusing to authorize the connection")
-    })?;
-    let request = {
-        let frame = read_frame(&mut stream)?;
-        frame
-            .strip_suffix(b"\n")
-            .filter(|line| line.len() <= MAX_FRAME_BYTES)
-            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid frame"))
-            .and_then(|line| {
-                parse_request(line).map_err(|_| {
-                    std::io::Error::new(std::io::ErrorKind::InvalidData, "bad request")
-                })
-            })
-    };
+    let (peer_pid, uid) = (credentials.pid(), credentials.uid());
     #[cfg(test)]
-    if let Ok(request) = &request {
-        super::tests::delay_register_handler(request);
-    }
-    if matches!(&request, Ok(Request::Subscribe)) {
-        let subscribers = {
-            let (mutex, _) = &**shared;
-            Arc::clone(&lock_state(mutex).subscribers)
-        };
-        tracing::info!(peer_pid = ?peer_pid, caller_pid = ?caller.pid(), "subscription attached");
+    super::tests::delay_register_handler(&request);
+    if matches!(&request, Request::Subscribe) {
+        let subscribers = Arc::clone(&lock_state(&shared.0).subscribers);
+        tracing::info!(?peer_pid, caller_pid = ?caller.pid(), "subscription attached");
         return subscribers.attach(shared, stream, caller);
     }
-    let Ok(request) = request else {
-        return reply::failed(&stream, ErrCode::BadRequest, "invalid request frame");
-    };
     let caller_pid = if matches!(request, Request::Lock | Request::Deny { .. }) {
         Some(peer_pid)
     } else {
         caller.pid()
     };
-    let uid = peer.uid();
     if matches!(request, Request::Grants) {
         return metadata_writer.submit(stream, shared, move |result| {
             tracing::info!(

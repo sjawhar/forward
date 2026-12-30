@@ -1,5 +1,3 @@
-use std::io::{Read, Write};
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -9,9 +7,9 @@ use crate::peer::{ChildPeer, current_for_test};
 use crate::requests::{RequestId, RequestState};
 use crate::secret::{SecretBytes, SecretName};
 
-const OLD: &str = "fixture";
-const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+pub(super) const OLD: &str = "fixture";
+pub(super) const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+pub(super) const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
 pub(super) fn fixture() -> (tempfile::TempDir, Shared) {
     let directory = tempfile::tempdir().unwrap();
@@ -68,110 +66,6 @@ pub(super) fn install(shared: &Shared, token: &str, now: Instant, ttl: Duration)
         ttl,
     );
     scope
-}
-
-fn read_admitted(admitted: Admitted, mut client: UnixStream, shared: &Shared) -> String {
-    handle_admitted(admitted, shared).unwrap();
-    client
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .unwrap();
-    let mut reply = String::new();
-    client.read_to_string(&mut reply).unwrap();
-    reply
-}
-
-#[test]
-fn accepted_session_frames_and_mutations_cannot_use_a_newer_registration() {
-    for completed_before_replacement in [false, true] {
-        for (frame, expected) in [
-            (format!("GET\tkey=KEY\ttoken={A}"), "ERR\tUNKNOWN_TOKEN\t"),
-            (
-                format!("REQUEST\tkey=KEY\ttoken={A}"),
-                "ERR\tUNKNOWN_TOKEN\t",
-            ),
-            (
-                format!("AUTHORIZE\tcap=browser\ttoken={A}"),
-                "ERR\tUNKNOWN_TOKEN\t",
-            ),
-            (
-                format!("REGISTER\tsession={OLD}\ttoken={A}\tpid=1"),
-                "ERR\tDENIED\t",
-            ),
-            (
-                format!("REGISTER\tsession=other\ttoken={A}\tpid=1"),
-                "ERR\tDENIED\t",
-            ),
-            (
-                format!("REGISTER\tsession={OLD}\ttoken={B}\tpid=1"),
-                "ERR\tDENIED\t",
-            ),
-            (format!("UNREGISTER\tsession={OLD}"), "ERR\tDENIED\t"),
-            ("UNREGISTER\tsession=absent".to_owned(), "OK\n"),
-        ] {
-            let (dir, shared) = fixture();
-            let path = dir.path().join("listener");
-            let listener = UnixListener::bind(&path).unwrap();
-            listener.set_nonblocking(true).unwrap();
-            register(&shared, A, OLD);
-            let mut client = UnixStream::connect(&path).unwrap();
-            client.write_all(frame.as_bytes()).unwrap();
-            if completed_before_replacement {
-                client.write_all(b"\n").unwrap();
-            }
-            let admitted = accept_stamped(&listener, &shared).unwrap();
-            assert_eq!(admitted.stamp, RegistrationId(1));
-            assert_eq!(
-                ready_request_lane(&admitted.stream).unwrap().is_some(),
-                completed_before_replacement
-            );
-            assert!(matches!(
-                command(&shared, &format!("UNREGISTER\tsession={OLD}")),
-                Outcome::Ok
-            ));
-            register(&shared, A, OLD);
-            install(&shared, A, Instant::now(), Duration::from_secs(30));
-            if !completed_before_replacement {
-                client.write_all(b"\n").unwrap();
-            }
-            let reply = read_admitted(admitted, client, &shared);
-            assert!(
-                reply.starts_with(expected),
-                "{} yielded {reply:?}",
-                frame.split('\t').next().unwrap()
-            );
-            assert!(!reply.contains("fixture-value"));
-            let mut current = UnixStream::connect(&path).unwrap();
-            current
-                .write_all(format!("GET\tkey=KEY\ttoken={A}\n").as_bytes())
-                .unwrap();
-            let admitted = accept_stamped(&listener, &shared).unwrap();
-            assert_eq!(
-                read_admitted(admitted, current, &shared),
-                "OK\tlen=13\nfixture-value"
-            );
-        }
-    }
-}
-
-#[test]
-fn a_complete_frame_in_the_kernel_backlog_gets_the_eventual_accept_stamp() {
-    let (dir, shared) = fixture();
-    let path = dir.path().join("listener");
-    let listener = UnixListener::bind(&path).unwrap();
-    listener.set_nonblocking(true).unwrap();
-    register(&shared, A, OLD);
-    let mut client = UnixStream::connect(&path).unwrap();
-    client
-        .write_all(format!("GET\tkey=KEY\ttoken={B}\n").as_bytes())
-        .unwrap();
-    register(&shared, B, OLD);
-    install(&shared, B, Instant::now(), Duration::from_secs(30));
-    let admitted = accept_stamped(&listener, &shared).unwrap();
-    assert_eq!(admitted.stamp, RegistrationId(2));
-    assert_eq!(
-        read_admitted(admitted, client, &shared),
-        "OK\tlen=13\nfixture-value"
-    );
 }
 
 #[test]

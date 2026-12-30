@@ -3,7 +3,7 @@ use std::os::unix::net::UnixStream;
 
 use super::{APPROVAL_VERBS, BrokerClient, HelloFields};
 use crate::response::{BrokerResponse, ClientError};
-use crate::{MAX_FRAME_BYTES, PROTOCOL_VERSION};
+use crate::{MAX_FRAME_BYTES, SHORT_PROTOCOL_VERSION};
 
 impl BrokerClient {
     /// Complete a version handshake on a caller-supplied connection.
@@ -12,7 +12,7 @@ impl BrokerClient {
     /// connection. A caller that needs to pin and inspect the Unix peer does so
     /// before passing the stream here.
     pub fn hello_on(&self, stream: UnixStream) -> Result<HelloFields, ClientError> {
-        let version = PROTOCOL_VERSION.to_string();
+        let version = SHORT_PROTOCOL_VERSION.to_string();
         let request = format!("HELLO\tversion={version}");
         let BrokerResponse::Fields(fields) = self.request_on(stream, &request)? else {
             return Err(ClientError::VersionHandshake);
