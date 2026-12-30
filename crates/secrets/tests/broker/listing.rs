@@ -156,9 +156,16 @@ fn grants_listing_never_contains_values() {
 #[test]
 fn a_tokenless_request_from_a_tty_with_control_bytes_lists_it_escaped() {
     let harness = Harness::start_with_waiting_sops(&["DEEL_API_KEY"]);
+    // A path cannot hold NUL, so that request has no terminal and no scope.
+    let (refused, _) = harness.send("GET\tkey=DEEL_API_KEY\ttty=/x\0\x1b[2Ky");
+    assert!(refused.starts_with("ERR\tNO_SCOPE\t"), "{refused}");
+    let terminal = nix::pty::openpty(None, None).unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let link = directory.path().join("x\x1b[2Ky");
+    std::os::unix::fs::symlink(nix::unistd::ttyname(&terminal.slave).unwrap(), &link).unwrap();
     let socket = harness.socket().clone();
-    let frame = "REQUEST\tkey=DEEL_API_KEY\ttty=/x\0\x1b[2Ky";
-    let reply = thread::spawn(move || send_to(&socket, frame));
+    let frame = format!("REQUEST\tkey=DEEL_API_KEY\ttty={}", link.display());
+    let reply = thread::spawn(move || send_to(&socket, &frame));
     wait_for_sops_calls(&harness, 1);
 
     let (header, payload) = harness.send("GRANTS");
@@ -169,11 +176,18 @@ fn a_tokenless_request_from_a_tty_with_control_bytes_lists_it_escaped() {
     assert!(header.starts_with("OK\tlen="), "{header}");
     let control = |byte: &u8| (*byte < 0x20 && !matches!(byte, b'\t' | b'\n')) || *byte == 0x7f;
     assert!(!payload.iter().any(control), "{payload:?}");
-    let tty = r"/x\0\u{001B}[2Ky";
-    let expected = format!("{KIND}request\tDEEL_API_KEY\ttty {tty}\tdecrypting, id 1\tNs\n");
-    assert_eq!(answer, expected);
+    let tty = format!(r"{}/x\u{{001B}}[2Ky", directory.path().display());
+    let row = format!("request\tDEEL_API_KEY\ttty {tty}\tdecrypting, id 1\tNs");
+    let rows: Vec<&str> = answer
+        .lines()
+        .filter(|line| line.contains("\ttty "))
+        .collect();
+    assert_eq!(rows, [row.as_str()]);
     drop(harness);
 }
 
 include!("listing/kinds.rs");
 include!("listing/together.rs");
+
+#[path = "listing/terminal.rs"]
+mod terminal;

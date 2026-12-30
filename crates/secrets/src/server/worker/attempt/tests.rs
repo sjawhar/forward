@@ -1,13 +1,17 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use nix::pty::openpty;
+use nix::unistd::ttyname;
+
 use super::{Job, State, finish_attempt};
-use crate::decrypt::AttemptError;
-use crate::grants::Scope;
+use crate::decrypt::{AttemptError, DecryptedHumanFile};
+use crate::grants::{Scope, test_scope};
 use crate::proto::ErrCode;
 use crate::requests::retry::MIN_RETRY_DELAY;
 use crate::requests::{RequestId, RequestState};
-use crate::secret::SecretName;
+use crate::secret::{SecretBytes, SecretName};
+use crate::store::{FileIdentity, FileTimestamp};
 
 fn state(directory: &Path) -> State {
     State::new(crate::Config {
@@ -27,11 +31,42 @@ fn state(directory: &Path) -> State {
     .unwrap()
 }
 
+fn key() -> SecretName {
+    SecretName::parse("DEEL_API_KEY").unwrap()
+}
+
+/// A request from a terminal that then closes, with a new terminal holding
+/// its path: the state, the request, its job, and the new terminal. A symlink
+/// in `directory` stands for the reused `/dev/pts/N`.
+fn request_from_a_replaced_terminal(
+    directory: &Path,
+) -> (State, RequestId, Job, nix::pty::OpenptyResult) {
+    let mut state = state(directory);
+    let (a, b) = (openpty(None, None).unwrap(), openpty(None, None).unwrap());
+    let path = directory.join("tty");
+    std::os::unix::fs::symlink(ttyname(&a.slave).unwrap(), &path).unwrap();
+    let tty = path.to_str().unwrap();
+    let terminals = state.registry.tokenless_terminal(tty).unwrap();
+    let scope = terminals.resolve(tty).unwrap();
+    let now = Instant::now();
+    let id = state
+        .queue
+        .enqueue(scope.clone(), key(), now, None)
+        .unwrap();
+    let generation = state.queue.mark_decrypting(id, now).unwrap();
+    let job = job(&state, id, generation, 1, &scope);
+    let staged = directory.join("staged");
+    std::os::unix::fs::symlink(ttyname(&b.slave).unwrap(), &staged).unwrap();
+    std::fs::rename(&staged, &path).unwrap();
+    drop(a);
+    (state, id, job, b)
+}
+
 fn job(state: &State, id: RequestId, generation: u64, attempt: u32, scope: &Scope) -> Job {
     Job {
         id,
         scope: scope.clone(),
-        key: SecretName::parse("DEEL_API_KEY").unwrap(),
+        key: key(),
         generation,
         attempt,
         lock_epoch: state.lock_epoch,
@@ -47,10 +82,7 @@ fn retry_a_killed_attempt_keeps_the_last_real_failure() {
     // Given a request whose first attempt found the key unreachable.
     let directory = tempfile::tempdir().unwrap();
     let mut state = state(directory.path());
-    let scope = Scope::Tty {
-        tty: directory.path().display().to_string(),
-        boot_id: "test-boot".to_owned(),
-    };
+    let (scope, _terminal) = test_scope("/dev/pts/attempt");
     let start = Instant::now();
     let id = state
         .queue
@@ -63,13 +95,15 @@ fn retry_a_killed_attempt_keeps_the_last_real_failure() {
         .unwrap();
     let first = state.queue.mark_decrypting(id, start).unwrap();
     let first_job = job(&state, id, first, 1, &scope);
-    finish_attempt(
-        &mut state,
-        first_job,
-        Err(AttemptError::unreachable_probe()),
+    let real_failure = AttemptError::unreachable_probe();
+    assert_ne!(
+        real_failure.code,
+        ErrCode::Internal,
+        "the kill must be distinguishable"
     );
+    finish_attempt(&mut state, first_job, Err(real_failure));
     assert_eq!(state.queue.state_of(id), Some(RequestState::Pending));
-    assert_eq!(state.failures, vec![(id, ErrCode::YubikeyUnreachable)]);
+    assert_eq!(state.failures, vec![(id, real_failure.code)]);
 
     // When a waiter's deadline ends the second attempt and its killed sops fails.
     // The first failure began the MIN_RETRY_DELAY wait, so `later` is past it.
@@ -85,5 +119,33 @@ fn retry_a_killed_attempt_keeps_the_last_real_failure() {
 
     // Then a coalesced waiter still reads the unreachable key, not the kill.
     assert_eq!(state.queue.state_of(id), Some(RequestState::TimedOut));
-    assert_eq!(state.failures, vec![(id, ErrCode::YubikeyUnreachable)]);
+    assert_eq!(state.failures, vec![(id, real_failure.code)]);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn a_decrypt_for_a_closed_terminal_installs_no_grant_when_a_new_terminal_holds_its_path() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut state, id, job, _b) = request_from_a_replaced_terminal(directory.path());
+    let decrypted = DecryptedHumanFile {
+        source: "test".to_owned(),
+        identity: FileIdentity::new(1, 2, 3, FileTimestamp::new(4, 5), FileTimestamp::new(6, 7)),
+        value: SecretBytes::from_vec(b"value".to_vec()),
+    };
+
+    finish_attempt(&mut state, job, Ok(decrypted));
+
+    assert_eq!(state.queue.state_of(id), Some(RequestState::Denied));
+    assert!(state.grants.is_empty());
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn a_retryable_failure_for_a_closed_terminal_denies_when_a_new_terminal_holds_its_path() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut state, id, job, _b) = request_from_a_replaced_terminal(directory.path());
+
+    finish_attempt(&mut state, job, Err(AttemptError::unreachable_probe()));
+
+    assert_eq!(state.queue.state_of(id), Some(RequestState::Denied));
 }

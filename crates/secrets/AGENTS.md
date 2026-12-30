@@ -26,7 +26,7 @@ client (secrets shim / opencode plugin)
    │  line protocol over <runtime>/secretsd.sock (0600)
    ▼
 secretsd ── grants: (scope, key) → SecretBytes, memory only
-   │        scope = token-verified session | (tty, boot-id) | omp process (`AUTHORIZE` only)
+   │        scope = token-verified session | terminal instance (tty, boot-id) | omp process (`AUTHORIZE` only)
    └──► sops + age + YubiKey       (blink = physical prompt; touch = authorization)
 ```
 
@@ -66,6 +66,7 @@ filenames in configured `secrets.human.d/` directories are brokered.
 | `src/decrypt/attempt.rs` | The stable code, label, and retry eligibility for one decrypt attempt. |
 | `src/decrypt/classify.rs` | Reduces sops stderr to a stable label, error code, and retry eligibility. Pure functions over bytes; the child's output never reaches a log. |
 | `src/grants.rs` | Scopes, session registrations, grant table, revocation. |
+| `src/grants/terminal.rs` | The pseudo-terminal instance of a tokenless scope: an `O_PATH` pin of its devpts node, so a later terminal at the same `/dev/pts/N` is a different scope. |
 | `src/requests.rs` | Request state machine, single-flight YubiKey queue, cooldown, the minimum delay before a failed request retries, pending limits. |
 | `src/listing.rs` | The `GRANTS` answer: the secret-grant table, then requests, receipts and capability grants behind a `KIND` header, held to one frame; `no active grants` when none is live. |
 | `src/audit.rs` | Sanitizes values shared by audit-log surfaces, and the tty scope that `secrets grants` writes through it (`Scope::label`). It must leave a real tty path unchanged, since `lists_grant` compares that field with the caller's tty. |

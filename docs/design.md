@@ -237,8 +237,9 @@ with — enforcement is cryptographic.
 ## Authorization model
 
 A secret grant is stored under a `(scope, key)` pair in broker memory. A scope
-is a token-verified session, `(tty, boot-id)`, or, for `AUTHORIZE` only, an omp
-process identified by its pid and start time. The tokenless `AUTHORIZE` scope
+is a token-verified session, a pseudo-terminal instance written as
+`(tty, boot-id)`, or, for `AUTHORIZE` only, an omp process identified by its
+pid and start time. The tokenless `AUTHORIZE` scope
 selects its omp process by name and ancestry: the nearest ancestor of the
 caller whose name in `/proc/<pid>/stat` is exactly `omp`.
 
@@ -332,10 +333,33 @@ caller whose name in `/proc/<pid>/stat` is exactly `omp`.
   any in-process code sharing that process is inside the same trust domain
   anyway — the same reasoning that makes the sibling-session bullet's
   "same-UID residual" acceptable.
-- **Tokenless requests** (the human at an interactive shell): keyed on
-  `(tty, boot-id)` as the grant scope; same touch flow; revoked when the tty
-  vanishes. They are rejected outright from PTYs registered as agent-session
-  ttys, and their scope is retained in the journald audit event.
+- **Tokenless requests** (the human at an interactive shell): keyed on the
+  pseudo-terminal instance as the grant scope; same touch flow; revoked when
+  that terminal closes. Linux gives a closed terminal's `/dev/pts/N`, inode
+  number and device number to the next terminal, so the path names no instance.
+  When it resolves a request, the daemon opens the submitted path with
+  `O_PATH`, outside `State` and in the daemon's mount namespace, and answers
+  `NO_SCOPE` unless it reaches a devpts terminal node: a virtual console, a
+  serial line or a standard input opened through `/dev/tty` gets `NO_SCOPE`. A
+  symlink to a devpts node is accepted, and the submitted string stays the
+  label. The daemon holds that descriptor while a request or grant refers to
+  the terminal. devpts unlinks a terminal's node when the terminal closes and
+  never links it again, so a later request joins a held instance only when the
+  held node is still linked after the new path was opened. A terminal that
+  reuses a closed terminal's number is therefore a different scope and needs
+  its own touch, whether or not a sweep has run. The sweep and the check before
+  a grant is installed read the held node with `fstat`, not the path. At most
+  128 instances are held at once; a request for another gets
+  `TOO_MANY_PENDING`. A finished request keeps its terminal until it is pruned,
+  so a same-UID process that opens 128 terminals can hold that limit for up to
+  twice the request lifetime (the same-UID residual). Tokenless requests are
+  rejected outright from PTYs registered as agent-session ttys, and their scope
+  is retained in the journald audit event. That check compares the submitted
+  string, as before, so another spelling of an agent's path passes it. The
+  daemon does not check that the caller is on the terminal it names (the
+  same-UID residual above). A terminal that closes after the last check can
+  still race a send or a launch. The open runs on the request's connection
+  lane, so a path whose open blocks stalls that lane, not `State`.
 - Requests from other-UID peers: refused by the socket node, which is owner-only
   (`S_IFSOCK`, this uid, mode exactly `0600`) from the moment it can be
   connected to — created under `umask 0177` on the bind path rather than

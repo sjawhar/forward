@@ -1,5 +1,8 @@
+use std::sync::Arc;
+
 use containment::omp::OmpProcess;
 
+use super::terminal::Terminals;
 use super::{Refusal, Scope, SessionToken};
 use crate::peer::{Liveness, PeerIdentity};
 use crate::proto::ErrCode;
@@ -55,7 +58,7 @@ pub enum ScopeUse {
 pub struct Registry {
     pub(super) sessions: Vec<Registration>,
     agent_ttys: Vec<String>,
-    boot_id: String,
+    terminals: Arc<Terminals>,
     omp_locator: fn(&PeerIdentity) -> Option<OmpProcess>,
 }
 
@@ -67,27 +70,34 @@ impl Default for Registry {
 
 impl Registry {
     /// Build a registry bound to one kernel boot.
-    pub const fn new(boot_id: String) -> Self {
+    pub fn new(boot_id: String) -> Self {
         Self {
             sessions: Vec::new(),
             agent_ttys: Vec::new(),
-            boot_id,
+            terminals: Arc::new(Terminals::new(boot_id)),
             omp_locator: PeerIdentity::nearest_omp,
         }
     }
 
     #[cfg(test)]
-    pub(crate) const fn new_with_omp_locator(
+    pub(crate) fn new_with_omp_locator(
         boot_id: String,
         omp_locator: fn(&PeerIdentity) -> Option<OmpProcess>,
     ) -> Self {
         Self {
-            sessions: Vec::new(),
-            agent_ttys: Vec::new(),
-            boot_id,
             omp_locator,
+            ..Self::new(boot_id)
         }
     }
+
+    /// The resolver for a tokenless terminal, unless an agent session used it.
+    /// Resolving opens the path, so `resolve_access` does it outside `State`.
+    pub(crate) fn tokenless_terminal(&self, tty: &str) -> Result<Arc<Terminals>, ErrCode> {
+        (!self.is_agent_tty(tty))
+            .then(|| Arc::clone(&self.terminals))
+            .ok_or(ErrCode::AgentTty)
+    }
+
     /// Record a session token, returning any *different* token previously bound
     /// to this session, whose grants must be revoked.
     ///
@@ -223,11 +233,8 @@ impl Registry {
                 Ok(Scope::Session(*presented))
             }
             None => match tty {
-                Some(tty) if self.is_agent_tty(tty) => Err(ErrCode::AgentTty),
-                Some(tty) => Ok(Scope::Tty {
-                    tty: tty.to_owned(),
-                    boot_id: self.boot_id.clone(),
-                }),
+                // Opens the path; the daemon resolves it in `resolve_access`.
+                Some(tty) => self.tokenless_terminal(tty)?.resolve(tty),
                 None if use_ == ScopeUse::Capability => caller
                     .and_then(|caller| (self.omp_locator)(caller))
                     .map(|omp| Scope::Omp {

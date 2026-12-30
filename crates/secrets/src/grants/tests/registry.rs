@@ -78,10 +78,12 @@ fn unknown_token_never_falls_back_to_tokenless() {
 #[cfg_attr(miri, ignore)]
 fn omp_scope_tty_stays_the_scope_when_an_omp_is_available() {
     let mut registry = Registry::new_with_omp_locator("test-boot".to_owned(), found_omp);
+    let terminal = nix::pty::openpty(None, None).unwrap();
+    let path = nix::unistd::ttyname(&terminal.slave).unwrap();
     let scope = registry
         .resolve(
             None,
-            Some("/dev/pts/7"),
+            path.to_str(),
             Some(&crate::peer::current_for_test()),
             ScopeUse::Capability,
         )

@@ -41,6 +41,15 @@ pub(super) fn resolve_access(
         .map(|token_hex| SessionToken::parse_hex(token_hex.as_str()))
         .transpose()?;
     let (mutex, _) = &**shared;
+    // A tokenless terminal opens the submitted path, which can block, so it is
+    // resolved outside `State`. A session can claim the terminal meanwhile, so
+    // the agent terminal check runs again after the open.
+    if let (None, Some(tty)) = (&token, access.tty.as_deref()) {
+        let terminals = lock_state(mutex).registry.tokenless_terminal(tty)?;
+        let scope = terminals.resolve(tty)?;
+        lock_state(mutex).registry.tokenless_terminal(tty)?;
+        return Ok((scope, key));
+    }
     let mut state = lock_state(mutex);
     let scope =
         state

@@ -1,6 +1,6 @@
 use std::fmt;
 
-use super::SessionToken;
+use super::{SessionToken, Terminal};
 use crate::audit::sanitize_audit_value;
 
 /// What a grant belongs to.
@@ -11,10 +11,12 @@ pub enum Scope {
     Session(SessionToken),
     /// A human at an interactive terminal.
     Tty {
-        /// Controlling terminal device path.
+        /// Submitted terminal path, retained for scope labels.
         tty: String,
         /// Kernel boot identity captured when the daemon started.
         boot_id: String,
+        /// The pseudo-terminal at that path when the request was resolved.
+        instance: Terminal,
     },
     /// An omp process identified by its kernel pid and start time.
     Omp {
