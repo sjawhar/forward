@@ -9,7 +9,7 @@
 //! ancestry walk uses the reported numbers and checks the pinned endpoints
 //! again before it accepts the result.
 
-use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 
@@ -65,6 +65,12 @@ pub enum Liveness {
 #[derive(Debug, Clone)]
 pub struct PinnedPeer {
     pidfd: Arc<OwnedFd>,
+}
+
+impl AsFd for PinnedPeer {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.pidfd.as_fd()
+    }
 }
 
 impl PinnedPeer {

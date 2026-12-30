@@ -13,6 +13,7 @@ enum Trigger {
     Unregister,
     Displace,
     Reap,
+    Lease,
 }
 
 fn register(fixture: &FaultFixture, session: &str, token: &str) {
@@ -30,6 +31,7 @@ fn listing(fixture: &FaultFixture) -> String {
 
 fn retirement_matrix(trigger: Trigger) {
     let reaps = matches!(trigger, Trigger::Reap);
+    let leased = matches!(trigger, Trigger::Lease);
     for (token, name) in [(A, OLD), (A, "other"), (B, OLD)] {
         // Request 2 must still wait in cooldown at retirement, so the
         // cooldown outlasts the test. `a_replacement_decrypts_after_cooldown`
@@ -41,11 +43,14 @@ fn retirement_matrix(trigger: Trigger) {
         let heartbeat = line(&mut events);
         assert!(heartbeat.starts_with("EPOCH 0 instance="));
         let frame = |key, token| format!("REQUEST\tkey={key}\ttoken={token}");
+        let mut lease = leased.then(|| open_lease(&fixture, A, OLD));
         let (mut waiter, mut holder) = if reaps {
             let (waiter, process) = retire_holder::register_and_queue(&fixture, A, OLD);
             (waiter, Some(process))
         } else {
-            register(&fixture, OLD, A);
+            if !leased {
+                register(&fixture, OLD, A);
+            }
             assert_eq!(fixture.response(&frame("FIRST", A)), "OK\tstatus=granted\n");
             (connect(&fixture.socket, &frame("SECOND", A)), None)
         };
@@ -74,6 +79,11 @@ fn retirement_matrix(trigger: Trigger) {
                 assert_eq!(fixture.response("UNREGISTER\tsession=fixture"), "OK\n");
             }
             Trigger::Displace => register(&fixture, OLD, D),
+            Trigger::Lease => {
+                let old = lease.as_mut().unwrap();
+                old.get_ref().shutdown(std::net::Shutdown::Write).unwrap();
+                assert_eq!(old.read(&mut [0]).unwrap(), 0);
+            }
             Trigger::Reap => {
                 let process = holder.as_mut().unwrap();
                 drop(process.0.stdin.take());
@@ -81,7 +91,12 @@ fn retirement_matrix(trigger: Trigger) {
                 assert_eq!(line(&mut events), heartbeat);
             }
         }
-        register(&fixture, name, token);
+        let _replacement = if leased {
+            Some(open_lease(&fixture, token, name))
+        } else {
+            register(&fixture, name, token);
+            None
+        };
         let pruned = listing(&fixture);
         assert!(
             !pruned
@@ -139,4 +154,24 @@ fn displacement_prunes_a_real_waiter_in_cooldown() {
 #[test]
 fn reap_prunes_a_real_waiter_in_cooldown() {
     retirement_matrix(Trigger::Reap);
+}
+
+fn open_lease(fixture: &FaultFixture, token: &str, session: &str) -> BufReader<UnixStream> {
+    let hello = fixture.response("HELLO\tversion=5");
+    let (_, suffix) = hello.split_once("instance=").unwrap();
+    let (instance, _) = suffix.split_once(" epoch=").unwrap();
+    assert_eq!(instance.len(), 32);
+    let frame =
+        format!("REGISTER_LEASE\tversion=5\tinstance={instance}\ttoken={token}\tsession={session}");
+    let mut stream = connect(&fixture.socket, &frame);
+    assert_eq!(
+        line(&mut stream),
+        format!("OK\tstatus=registered version=5 instance={instance}\n")
+    );
+    stream
+}
+
+#[test]
+fn lease_close_prunes_a_real_waiter_in_cooldown() {
+    retirement_matrix(Trigger::Lease);
 }

@@ -1,36 +1,21 @@
 use std::io::{self, IoSlice};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
-use std::time::Instant;
 
 use nix::sys::socket::{MsgFlags, sendmsg};
-use zeroize::Zeroizing;
 
 use super::dispatch::Outcome;
 use super::{Shared, State, lock_state};
-use crate::capability::Capability;
-use crate::grants::RegistrationId;
-use crate::proto::{ErrCode, PROTOCOL_VERSION, Response, format_response};
-use crate::receipts::ReceiptCandidate;
+use crate::proto::{ErrCode, Response, format_response};
 
+mod capability;
 mod grant;
 pub(super) mod metadata;
 
+#[cfg(test)]
+pub(super) use capability::mint_failure;
+pub(super) use capability::{MintReply, RedeemReply};
 pub(super) use grant::GrantReply;
-
-pub(super) struct MintReply {
-    pub(super) cap: Capability,
-    pub(super) candidate: ReceiptCandidate,
-    pub(super) wire: Zeroizing<String>,
-    pub(super) origin: Option<RegistrationId>,
-    pub(super) lock_epoch: u64,
-}
-
-pub(super) struct RedeemReply {
-    pub(super) cap: Capability,
-    pub(super) presented: Zeroizing<Box<[u8]>>,
-    pub(super) epoch: u64,
-}
 
 type Delivery = (&'static str, Option<usize>, io::Result<()>);
 
@@ -66,7 +51,7 @@ fn send(stream: &UnixStream, slices: &[IoSlice<'_>]) -> io::Result<()> {
     )
 }
 
-fn header(stream: &UnixStream, response: &Response<'_>) -> io::Result<()> {
+pub(super) fn header(stream: &UnixStream, response: &Response<'_>) -> io::Result<()> {
     send(
         stream,
         &[IoSlice::new(format_response(response).as_bytes())],
@@ -110,9 +95,9 @@ pub(super) fn deliver(
     let delivery = match outcome {
         Outcome::Ok => success(header(stream, &Response::Ok), None),
         Outcome::Failed(code, reason) => refused(stream, code, reason),
-        Outcome::Hello => {
+        Outcome::Hello(version) => {
             let fields = format!(
-                "version={PROTOCOL_VERSION} instance={} epoch={}",
+                "version={version} instance={} epoch={}",
                 state.instance, state.authority_epoch
             );
             let sent = header(stream, &Response::OkFields(&fields));
@@ -132,108 +117,7 @@ pub(super) fn deliver(
     delivery
 }
 
-pub(super) fn mint_failure(error: &io::Error) -> (ErrCode, &'static str) {
-    if error.kind() == io::ErrorKind::WouldBlock {
-        (ErrCode::TooManyPending, "too many outstanding receipts")
-    } else {
-        (ErrCode::Internal, "receipt entropy unavailable")
-    }
-}
-
-impl MintReply {
-    fn send(self, stream: &UnixStream, state: &mut State) -> Delivery {
-        if state.lock_epoch != self.lock_epoch || !state.origin_live(self.origin) {
-            return refused(
-                stream,
-                ErrCode::Denied,
-                "authorization revoked before delivery",
-            );
-        }
-        let index = match state.receipts.insert(
-            self.candidate,
-            self.cap,
-            self.origin,
-            self.lock_epoch,
-            Instant::now(),
-        ) {
-            Ok(index) => index,
-            Err(error) => {
-                let (code, reason) = mint_failure(&error);
-                return refused(stream, code, reason);
-            }
-        };
-        let result = send(
-            stream,
-            &[
-                IoSlice::new(b"OK\tstatus=authorized receipt="),
-                IoSlice::new(self.wire.as_bytes()),
-                IoSlice::new(b"\n"),
-            ],
-        );
-        if result.is_err() {
-            state.receipts.remove(index);
-        }
-        success(result, None)
-    }
-}
-
-impl RedeemReply {
-    fn send(self, stream: &UnixStream, state: &mut State) -> Delivery {
-        let now = Instant::now();
-        if self.epoch != state.authority_epoch {
-            return refused(
-                stream,
-                ErrCode::Denied,
-                "authority changed before redemption",
-            );
-        }
-        let Some(deadline) = now.checked_add(state.config.max_grant) else {
-            return refused(
-                stream,
-                ErrCode::Internal,
-                "capability grant deadline is out of range",
-            );
-        };
-        let ttl = state.config.max_grant.as_secs();
-        let registry = &state.registry;
-        let lock_epoch = state.lock_epoch;
-        let Some((cap, origin)) =
-            state
-                .receipts
-                .take_valid(self.presented.as_ref(), &self.cap, now, |origin, epoch| {
-                    epoch == lock_epoch
-                        && origin.is_none_or(|id| {
-                            registry
-                                .by_id(id)
-                                .is_some_and(|row| row.registration.root.is_running())
-                        })
-                })
-        else {
-            return refused(stream, ErrCode::Denied, "receipt is not redeemable");
-        };
-        if ttl == 0 {
-            return refused(
-                stream,
-                ErrCode::Internal,
-                "capability grant lifetime is zero",
-            );
-        }
-        let index = state.capability_grants.reserve(cap, deadline, origin);
-        let fields = format!(
-            "status=redeemed cap={} instance={} epoch={} ttl={ttl}",
-            self.cap.as_str(),
-            state.instance,
-            state.authority_epoch
-        );
-        let result = header(stream, &Response::OkFields(&fields));
-        if result.is_err() {
-            state.capability_grants.remove(index);
-        } else if let Some(id) = origin {
-            state.registry.mark_exported(id, state.authority_epoch);
-        }
-        success(result, None)
-    }
-}
-
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(super) use tests::{on_reserved, on_send};

@@ -41,8 +41,9 @@ secrets keep working unattended with zero interaction, exactly as today.
   including while the user is away. This is deliberate: presence is proven at
   grant time. The daemon checks pinned owners during its ten-second heartbeat
   and retires a session when the kernel confirms its owner has been reaped.
-  An unreadable descriptor, an unreaped process, and exec in the same PID
-  leave the registration in place.
+  For a legacy registration, an unreadable descriptor, an unreaped process,
+  and exec in the same process ID leave the row in place. A protocol-5 lease
+  retires independently on socket shutdown or owner exit.
 - **Open registration**: the broker socket is same-UID-open, so any process
   can register a token and pose as "a session". A forged registration cannot
   mint a grant — the touch requirement stands — but it can supply misleading
@@ -317,7 +318,8 @@ caller whose name in `/proc/<pid>/stat` is exactly `omp`.
   Ancestry refusals use `FOREIGN_CALLER`. At socket accept the broker captures
   the latest committed registration ID. A request carrying a token can only
   resolve a registration that existed at that boundary. Legacy commands that
-  target a newer row return `DENIED`. A frame still in the socket backlog gets
+  target a newer legacy row return `DENIED`. Legacy commands that target a
+  leased row return `BAD_REQUEST`. A frame still in the socket backlog gets
   its boundary when the broker accepts it, so fresh credentials still matter
   when a client can reconnect after replacement.
 
@@ -465,12 +467,84 @@ request → pending → decrypting → granted ──(session end | lock | its o
   applies `UNREGISTER`, processes in that tree holding the old token can
   still use it, subject to grant expiry or revocation. Per-anchor names keep
   legacy commands accepted after a restart from reaching the new anchor.
-- Protocol version 5 is planned to bind each registration to a live
-  connection. Exec or process death closes that connection and ends its
-  registration. A late command can affect only the old connection, and
-  retirement needs no client-side command.
 - Plaintext lifetime = union of active grants for that key; zeroized when
   the last grant dies.
+
+### Connection leases
+
+The broker accepts `HELLO` with `version=4` or `version=5` and echoes the
+requested version, current instance and wire authority epoch. The handshake
+consumes its connection. Unsupported versions return `VERSION_MISMATCH`.
+The Rust command-line client, Forward, Oh My Pi and OpenCode use version 4.
+
+A host opens a lease on a fresh socket to the same listener.
+
+```text
+REGISTER_LEASE\tversion=5\tinstance=<instance>\ttoken=<token>\tsession=<name>\n
+OK\tstatus=registered version=5 instance=<instance>\n
+```
+
+The opener takes exactly these four fields in any order and at most 320 bytes
+including its newline. A `REGISTER_LEASE` line that reaches 320 bytes without
+a newline is refused at once, without waiting for the 4,097-byte short-frame
+buffer. The instance and token take 32 and 64 lowercase hex digits,
+respectively. The name starts with an ASCII letter or digit and takes up to
+128 ASCII letters, digits, underscores or hyphens. Both token and name must be
+vacant. Their collision returns `BAD_REQUEST` with reason
+`lease credentials already registered`, also when the table is full. An old
+instance or terminal owner or stream returns `DENIED`. A full lease table
+returns `INTERNAL` with reason `lease capacity reached`. A refused opener
+acquires no registration ID. Short operations use the ordinary token and
+ancestry checks.
+
+The readiness loop installs watches on the exact stream and pinned owner
+before it takes the authority lock, because watch insertion can sleep in the
+kernel. Under that lock, the same one as socket accept, it checks every
+existing lease for terminal state with zero-time polls of eight leases at a
+time, retires the terminal rows, checks the instance, vacancy and capacity,
+rejects buffered input after the opener, and requires the new stream and owner
+to be live. It then sends one complete nonblocking acknowledgement and
+publishes the row before it releases the lock. An old lease that closes while
+the opener waits for the lock is therefore retired before the replacement is
+acknowledged. Watch removal and waiter wakeups follow the lock. An incomplete
+send leaves no row or registration ID. Once acknowledged, any input, write
+shutdown, end of file, socket error, or owner exit retires that connection's
+registration through the same transaction as legacy retirement. A retirement
+that commits outside the loop writes a coalesced eventfd wake, and the loop
+then releases the watches and stream of each lease whose row is gone.
+Permission checks also poll the exact stream and owner with zero timeout at
+token resolution, hardware launch, attempt completion and final authority
+delivery.
+
+The host holds the lease socket in its own process, opens it with close-on-exec
+and excludes it from child descriptor mappings. A native fork-only child must
+close any inherited copy. The host completes write shutdown before opening a
+replacement. The broker detects owner exit before reap even when a child holds
+a copy. A copy held across same-process exec keeps the stream open, so the exec
+case depends on the host's descriptor discipline.
+
+Level-triggered `epoll` admits 64 ordinary and 16 overflow first frames. Each
+has 250 ms from daemon accept to complete a line, even if it starts empty. A
+complete short frame before write shutdown still reaches its worker. At 80
+slots the loop pauses the listener watch and leaves new arrivals in the kernel
+backlog. The loop retires closed leases and expires old frames before admitting
+new connections. It accepts at most 32 sockets and commits at most eight
+leases per turn. Complete lease openers wait in a first-in, first-out queue and
+keep the loop runnable without another kernel event. Established leases hold
+no frame buffer or request worker. The four short lanes keep their existing
+worker and queue limits, including a separate subscription lane.
+
+The packaged service allows 2,048 descriptors. Registration capacity reserves
+128 descriptors for the rest of the daemon and 262 for short connections and
+subscribers, then splits the remaining descriptor budget evenly between legacy
+pins and lease stream/pin pairs. The maximums are 512 legacy rows and 256
+leases. The daemon reports the effective caps at startup. At descriptor
+exhaustion, it pauses accept and continues established watches. A spare
+descriptor lets it accept and close one queued connection on process-wide
+exhaustion. A failed peer pin or listener watch rearm pauses accept for 25 ms,
+and a failed lease watch refuses only that opener. Established leases stay
+live in each case. Systemd restores blocking mode when it passes the shared listener
+to a service, including on rollback.
 
 ### Capabilities
 

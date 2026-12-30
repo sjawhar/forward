@@ -1,11 +1,12 @@
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Bound::{Excluded, Included};
+use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 
 use containment::omp::OmpProcess;
 
 use super::terminal::Terminals;
-use super::{Scope, SessionToken};
+use super::{Refusal, Scope, SessionToken};
 use crate::peer::PeerIdentity;
 use crate::proto::ErrCode;
 
@@ -17,9 +18,10 @@ pub(crate) use claim::tests::on_checked;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct RegistrationId(pub(crate) u64);
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 enum RegistrationKind {
     Legacy,
+    Lease(Arc<UnixStream>),
 }
 
 /// A proposed harness session registration.
@@ -85,6 +87,7 @@ pub struct Registry {
     // Preserve constant-time token comparisons, including rejected lookups.
     tokens: Vec<(SessionToken, RegistrationId)>,
     watermark: RegistrationId,
+    legacy_limit: usize,
     agent_ttys: Vec<String>,
     terminals: Arc<Terminals>,
     omp_locator: fn(&PeerIdentity) -> Option<OmpProcess>,
@@ -104,6 +107,7 @@ impl Registry {
             names: HashMap::new(),
             tokens: Vec::new(),
             watermark: RegistrationId::default(),
+            legacy_limit: 512,
             agent_ttys: Vec::new(),
             terminals: Arc::new(Terminals::new(boot_id)),
             omp_locator: PeerIdentity::nearest_omp,
@@ -131,6 +135,20 @@ impl Registry {
 
     pub(crate) const fn watermark(&self) -> RegistrationId {
         self.watermark
+    }
+
+    fn next_row(
+        &self,
+        registration: Registration,
+        kind: RegistrationKind,
+    ) -> Result<RegistrationRow, Refusal> {
+        let id = self.watermark.0.checked_add(1).ok_or(Refusal::Capacity)?;
+        Ok(RegistrationRow {
+            id: RegistrationId(id),
+            registration,
+            kind,
+            exported_epoch: None,
+        })
     }
 
     pub(crate) fn insert(&mut self, row: RegistrationRow) {
@@ -208,5 +226,6 @@ impl Registry {
     }
 }
 
+mod lease;
 #[cfg(test)]
 mod test_helpers;

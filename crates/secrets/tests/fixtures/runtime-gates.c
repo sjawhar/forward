@@ -173,8 +173,16 @@ static int watched_fdinfo(int fd, const char *pid_path) {
     return field && sscanf(field + 5, "%d", &pid) == 1 && pid == target;
 }
 
-static _Thread_local int proc_request;
-static _Thread_local unsigned proc_reads;
+// The reactor thread reads a frame and a short worker serves it, so the request
+// marker is process-wide. The maintenance sweep never serves a request.
+static int proc_request;
+static unsigned proc_reads;
+
+static int serving_request(void) {
+    char name[16] = {0};
+    return __atomic_load_n(&proc_request, __ATOMIC_ACQUIRE)
+        && (prctl(PR_GET_NAME, name) || strcmp(name, "secretsd-maint"));
+}
 
 int open64(const char *path, int flags, ...) {
     mode_t mode = 0;
@@ -189,7 +197,8 @@ int open64(const char *path, int flags, ...) {
     int saved = errno;
     remember_pin(fd, path, flags);
     const char *stat = getenv("SECRETSD_TEST_PROC_STAT_PATH");
-    if (proc_request && stat && !strcmp(path, stat)) {
+    const int request = serving_request();
+    if (request && stat && !strcmp(path, stat)) {
         mark_entered("SECRETSD_TEST_PROC_ENTERED");
         const char *release = getenv("SECRETSD_TEST_PROC_RELEASE");
         while (release && access(release, F_OK)) usleep(2000);
@@ -198,8 +207,9 @@ int open64(const char *path, int flags, ...) {
     const char prefix[] = "/proc/self/fdinfo/";
     const char *read_number = getenv("SECRETSD_TEST_CLAIM_FDINFO_READ");
     if (fd >= 0 && watch && !strncmp(path, prefix, sizeof(prefix) - 1)
-            && (!read_number || proc_request) && watched_fdinfo(fd, watch)
-            && (!read_number || ++proc_reads == strtoul(read_number, NULL, 10))) {
+            && (!read_number || request) && watched_fdinfo(fd, watch)
+            && (!read_number || __atomic_add_fetch(&proc_reads, 1, __ATOMIC_ACQ_REL)
+                == strtoul(read_number, NULL, 10))) {
         mark_entered("SECRETSD_TEST_FDINFO_ENTERED");
         const char *release = getenv("SECRETSD_TEST_FDINFO_RELEASE");
         if (release) {
@@ -225,7 +235,7 @@ int accept4(int fd, struct sockaddr *addr, socklen_t *len, int flags) {
     const char *trigger = getenv("SECRETSD_TEST_FAIL_ACCEPT");
     if (trigger && !access(trigger, F_OK)) {
         mark_entered("SECRETSD_TEST_ACCEPT_ENTERED");
-        errno = EMFILE;
+        errno = EIO;
         return -1;
     }
     int (*real_accept)(int, struct sockaddr *, socklen_t *, int) =
@@ -234,10 +244,6 @@ int accept4(int fd, struct sockaddr *addr, socklen_t *len, int flags) {
     if (client >= 0 && watched_client(client)) {
         gate_io("SECRETSD_TEST_ADMISSION_ENABLE", "SECRETSD_TEST_WATCHED_ACCEPTED",
                 "SECRETSD_TEST_WATCHED_ACCEPT_RELEASE");
-    }
-    if (client >= 0 && named_client(client, "SECRETSD_TEST_CONTROL_CLIENT")) {
-        gate_io("SECRETSD_TEST_ADMISSION_ENABLE", "SECRETSD_TEST_CONTROL_ACCEPTED",
-                "SECRETSD_TEST_CONTROL_RELEASE");
     }
     return client;
 }
@@ -266,33 +272,17 @@ static int watched_client(int fd) {
 ssize_t recv(int fd, void *bytes, size_t length, int flags) {
     ssize_t (*real_recv)(int, void *, size_t, int) = dlsym(RTLD_NEXT, "recv");
     if (flags & MSG_PEEK) return real_recv(fd, bytes, length, flags);
-    const int watched = watched_client(fd);
-    if (watched) {
-        gate_io("SECRETSD_TEST_ADMISSION_ENABLE", "SECRETSD_TEST_ADMISSION_ENTERED",
-                "SECRETSD_TEST_ADMISSION_RELEASE");
-    }
     ssize_t result = real_recv(fd, bytes, length, flags);
     int saved = errno;
     if (result > 0 && (getenv("SECRETSD_TEST_PROC_STAT_PATH") || getenv("SECRETSD_TEST_CLAIM_FDINFO_READ"))) {
-        proc_request = memmem(bytes, result, "REGISTER\t", 9) != NULL
+        __atomic_store_n(&proc_reads, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&proc_request, memmem(bytes, result, "REGISTER\t", 9) != NULL
                     || memmem(bytes, result, "UNREGISTER\t", 11) != NULL
-                    || memmem(bytes, result, "AUTHORIZE\t", 10) != NULL;
-        proc_reads = 0;
+                    || memmem(bytes, result, "AUTHORIZE\t", 10) != NULL, __ATOMIC_RELEASE);
     }
-    if (watched && result > 0) {
-        if (memchr(bytes, '\n', (size_t)result)) {
-            gate_io("SECRETSD_TEST_ADMISSION_ENABLE", "SECRETSD_TEST_FRAME_ENTERED",
-                    "SECRETSD_TEST_FRAME_RELEASE");
-        } else {
-            gate_io("SECRETSD_TEST_ADMISSION_ENABLE", "SECRETSD_TEST_FRAGMENT_ENTERED",
-                    "SECRETSD_TEST_FRAGMENT_RELEASE");
-        }
-    }
-    if (result > 0 && named_client(fd, "SECRETSD_TEST_REPLACEMENT_CLIENT")) {
-        if (memchr(bytes, '\n', (size_t)result))
-            mark_entered("SECRETSD_TEST_REPLACEMENT_FRAME");
-        else
-            mark_entered("SECRETSD_TEST_REPLACEMENT_FRAGMENT");
+    if (result > 0 && watched_client(fd)) {
+        mark_entered(memchr(bytes, '\n', (size_t)result)
+            ? "SECRETSD_TEST_FRAME_ENTERED" : "SECRETSD_TEST_FRAGMENT_ENTERED");
     }
     errno = saved;
     return result;

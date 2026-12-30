@@ -23,14 +23,14 @@ const TOKEN: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 
 struct AdmissionHook {
     accepted: mpsc::Sender<(UnixStream, mpsc::Sender<()>)>,
-    routed: mpsc::Sender<Option<ConnectionLane>>,
+    routed: mpsc::Sender<ConnectionLane>,
 }
 
 thread_local! {
     static HOOK: RefCell<Option<AdmissionHook>> = const { RefCell::new(None) };
 }
 
-pub(in crate::server) fn before_peek(stream: &UnixStream) {
+pub(in crate::server) fn after_accept(stream: &UnixStream) {
     HOOK.with_borrow(|hook| {
         if let Some(hook) = hook {
             setsockopt(stream, SndBuf, &1024).unwrap();
@@ -44,7 +44,7 @@ pub(in crate::server) fn before_peek(stream: &UnixStream) {
     });
 }
 
-pub(in crate::server) fn routed(lane: Option<ConnectionLane>) {
+pub(in crate::server) fn routed(lane: ConnectionLane) {
     HOOK.with_borrow(|hook| {
         if let Some(hook) = hook {
             hook.routed.send(lane).unwrap();
@@ -56,7 +56,7 @@ struct Broker {
     _directory: tempfile::TempDir,
     path: PathBuf,
     accepted: mpsc::Receiver<(UnixStream, mpsc::Sender<()>)>,
-    routed: mpsc::Receiver<Option<ConnectionLane>>,
+    routed: mpsc::Receiver<ConnectionLane>,
     stop: Arc<AtomicBool>,
     shared: Shared,
     server: Option<JoinHandle<io::Result<()>>>,
@@ -125,16 +125,13 @@ impl Broker {
         let (server, advance) = self.accepted.recv_timeout(WAIT).unwrap();
         client.write_all(frame.as_bytes()).unwrap();
         advance.send(()).unwrap();
+        // Admission routes a first frame only once it is complete.
+        client.write_all(suffix.as_bytes()).unwrap();
         let lane = self.routed.recv_timeout(WAIT).unwrap();
-        if suffix.is_empty() {
-            if frame == "LOCK\n" {
-                assert!(matches!(lane, Some(ConnectionLane::Control)), "{lane:?}");
-            } else {
-                assert!(matches!(lane, Some(ConnectionLane::Fast)), "{lane:?}");
-            }
+        if frame == "LOCK\n" {
+            assert!(matches!(lane, ConnectionLane::Control), "{lane:?}");
         } else {
-            assert!(lane.is_none(), "fragment bypassed the Main lane: {lane:?}");
-            client.write_all(suffix.as_bytes()).unwrap();
+            assert!(matches!(lane, ConnectionLane::Fast), "{lane:?}");
         }
         (client, server)
     }

@@ -25,7 +25,10 @@ mod admission;
 mod approval;
 mod connection;
 mod dispatch;
+#[cfg(test)]
+mod faults;
 mod grant_liveness;
+mod lease;
 mod listener;
 mod maintenance;
 mod pool;
@@ -44,9 +47,9 @@ mod subscribers;
 mod worker;
 
 #[cfg(test)]
-use admission::{Admitted, ConnectionLane, accept_stamped, ready_request_lane, request_lane};
+use admission::{ConnectionLane, accept_stamped, request_lane};
 #[cfg(test)]
-use connection::{audit_context, handle, handle_admitted_for_test as handle_admitted, read_frame};
+use connection::{audit_context, handle, handle_admitted, read_frame};
 #[cfg(test)]
 use dispatch::{Outcome, dispatch};
 use listener::listener;
@@ -67,9 +70,8 @@ const CONTROL_CONNECTION_QUEUE_DEPTH: usize = 8;
 const SUBSCRIPTION_CONNECTION_WORKERS: usize = 1;
 const SUBSCRIPTION_CONNECTION_QUEUE_DEPTH: usize = 8;
 #[cfg(test)]
-const CONNECTION_CAPACITY: usize = CONNECTION_WORKERS + CONNECTION_QUEUE_DEPTH;
+const CONNECTION_CAPACITY: usize = 80;
 const CONNECTION_READ_TIMEOUT: Duration = Duration::from_millis(250);
-const CONNECTION_CAPACITY_RESPONSE: &[u8] = b"ERR\tINTERNAL\tconnection capacity reached\n";
 pub(super) const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
 
 #[derive(Debug)]
@@ -87,6 +89,7 @@ struct State {
     lock_epoch: u64,
     authority_epoch: u64,
     authority_changed: Option<mpsc::SyncSender<()>>,
+    lease_retired: Option<Arc<nix::sys::eventfd::EventFd>>,
     subscribers: Arc<SubscriberHub>,
     stopping: bool,
     hardware_group: Option<HardwareGroup>,
@@ -117,6 +120,7 @@ impl State {
             lock_epoch: 0,
             authority_epoch: 0,
             authority_changed: None,
+            lease_retired: None,
             subscribers: Arc::new(SubscriberHub::default()),
             stopping: false,
             hardware_group: None,
@@ -126,11 +130,7 @@ impl State {
     }
 
     fn origin_live(&self, origin: Option<RegistrationId>) -> bool {
-        origin.is_none_or(|id| {
-            self.registry
-                .by_id(id)
-                .is_some_and(|row| row.registration.root.is_running())
-        })
+        origin.is_none_or(|id| self.registry.active(id))
     }
 
     fn advance_authority(&mut self) {
@@ -149,6 +149,13 @@ impl State {
         }
     }
 
+    // Closing the metadata writer under State fences queued GRANTS replies
+    // with the authority replies and launch permits that `stopping` fences.
+    fn commit_stop(&mut self, metadata_writer: &reply::metadata::Writer) {
+        metadata_writer.close();
+        self.stopping = true;
+    }
+
     // Return the peer pins to close after the caller releases State.
     fn retire_registrations(
         &mut self,
@@ -157,9 +164,11 @@ impl State {
         let mut retired = Vec::new();
         let mut peers = Vec::new();
         let mut exported = false;
+        let mut leased = false;
         for id in ids {
             if let Some(row) = self.registry.remove(id) {
                 retired.push(id);
+                leased |= row.leased();
                 exported |= row.exported_epoch == Some(self.authority_epoch);
                 peers.push(row.registration.root);
             }
@@ -173,6 +182,10 @@ impl State {
         self.capability_grants.retire(&retired);
         if exported {
             self.advance_authority();
+        }
+        if leased && let Some(wake) = &self.lease_retired {
+            // A pending eventfd counter is already a wake. Writes never wait.
+            let _ = wake.write(1);
         }
         peers
     }

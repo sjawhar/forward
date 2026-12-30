@@ -71,7 +71,9 @@ filenames in configured `secrets.human.d/` directories are brokered.
 | `src/requests.rs` | Request state machine, single-flight YubiKey queue, cooldown, the minimum delay before a failed request retries, pending limits. |
 | `src/listing.rs` | The `GRANTS` answer: the secret-grant table, then requests, receipts and capability grants behind a `KIND` header, held to one frame; `no active grants` when none is live. |
 | `src/audit.rs` | Sanitizes values shared by audit-log surfaces, and the tty scope that `secrets grants` writes through it (`Scope::label`). It must leave a real tty path unchanged, since `lists_grant` compares that field with the caller's tty. |
-| `src/server.rs` | Accept-time registration watermark, four connection lanes, retirement transaction and request audit. |
+| `src/server.rs` | Shared daemon state and the exact-registration retirement transaction. |
+| `src/server/admission.rs` | Level-triggered readiness, first-frame slots, short-worker handoff, descriptor and listener-watch backoff, and the lease retirement wake. |
+| `src/server/lease.rs` | Protocol-5 lease opening, exact descriptor watches and retirement before replacement acknowledgement. |
 | `src/server/listener.rs` | Creating or adopting the listening socket; proving its node is owner-only (`0600`); the peer uid gate that rests on that proof. |
 | `src/server/dispatch.rs` | Protocol-op routing and request/response decisions. |
 | `src/server/approval.rs` | The approval wait lifecycle and the final error after expiry. |
@@ -91,11 +93,11 @@ filenames in configured `secrets.human.d/` directories are brokered.
 |---|---|
 | Change how a request is authorized | `resolve_access`, `src/server/approval/access.rs` |
 | Change ancestry / peer identity | `PinnedPeer::from_stream` and `PinnedPeer::descends_from`, `crates/containment/src/pinned.rs`; `identify`, `src/peer.rs` |
-| Change who may claim or release a session identifier | `Registry::prepare_register` and `Registry::removable`, `src/grants/registry.rs`; the refusal is `refused`, `src/server/dispatch/control.rs` |
-| Change which peers may connect at all | `assert_owner_only`, `src/server/listener.rs`; the peer uid gate in `handle`, `src/server.rs`, through `same_user`, `crates/containment/src/uid.rs`; the rationale is `docs/design.md` "Requests from other-UID peers" |
+| Change who may claim or release a session identifier | `Registry::prepare_register` and `Registry::removable`, `src/grants/registry/claim.rs`; the refusal is `refused`, `src/server/dispatch/control.rs` |
+| Change which peers may connect at all | `assert_owner_only`, `src/server/listener.rs`; the peer uid gate in `Admission::accept`, `src/server/admission/accept.rs`, through `same_user`, `crates/containment/src/uid.rs`; the rationale is `docs/design.md` "Requests from other-UID peers" |
 | Add or change a protocol op | `Request` and `parse_request`, `src/proto/request.rs`; `src/proto/response.rs` |
 | Change source-root configuration | `Sources::config_path` and `Sources::load`, `src/config.rs` |
-| Change what the audit line records | the `request handled` line in `handle`, `src/server.rs`, and its context from `audit_context` beside it; sanitization in `sanitize_audit_value`, `src/audit.rs` |
+| Change what the audit line records | the `request handled` line in `handle_short`, `src/server/connection.rs`, and its context from `audit_context` beside it; sanitization in `sanitize_audit_value`, `src/audit.rs` |
 | Change how sops is invoked | `src/decrypt.rs`; attempt outcomes in `src/decrypt/attempt.rs`; failure classes in `src/decrypt/classify.rs` |
 | Change how the runtime directory is resolved | `resolveRuntimeDir`, `opencode/plugins/secretsd.ts`; `SocketPath::resolve` and `runtime_dir`, `crates/proto/src/client.rs` |
 | Change which socket either half connects to | `resolveSocketPath`, `opencode/plugins/secretsd.ts`; `BrokerClient::from_environment`, `crates/proto/src/client.rs` |
@@ -147,7 +149,7 @@ of them is a bug even if tests pass:
    allocate a pty. The same rule governs the registry itself: once a live
    process holds a session, only it or one of its descendants may bind a
    different token to that session identifier or `UNREGISTER` it
-   (`Registry::prepare_register` and `Registry::removable`, `src/grants/registry.rs`).
+   (`Registry::prepare_register` and `Registry::removable`, `src/grants/registry/claim.rs`).
    Without that, any same-uid process could name a live session and displace
    it, leaving the victim answering `UNKNOWN_TOKEN` with no error of its own —
    dispatch://INFRA-1644. This contains callers outside the session tree;
@@ -234,11 +236,10 @@ expiry or revocation.
 
 Per-anchor names keep delayed legacy commands that arrive after a replacement
 from targeting that anchor. The daemon also refuses a legacy command for a
-registration newer than the accepted connection. The planned protocol version
-5 ties registration
-to a live connection, which closes on exec or process death. A late
-command affects only its old connection. The daemon ends the registration
-without client-side retirement.
+registration newer than the accepted connection. Oh My Pi and OpenCode use
+protocol 4. The daemon also serves protocol 5, which binds a registration to
+one connection and its pinned owner. See [Connection leases](../../docs/design.md#connection-leases)
+for the wire and descriptor contract.
 
 The wire protocol is the contract between client and daemon: it carries a
 version in the handshake, and a mismatch must fail loudly rather than degrade.

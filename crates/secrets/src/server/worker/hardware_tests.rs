@@ -6,6 +6,7 @@ use crate::server::dispatch::Outcome;
 use crate::server::registration_tests::command;
 
 mod fixture;
+mod lease;
 mod permits;
 pub(super) mod post_attempt;
 mod retirement;

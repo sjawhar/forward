@@ -55,7 +55,7 @@ impl GrantReply {
                 "grant terminal could not be verified",
             );
         }
-        if !state.origin_live(self.scope.registration()) || state.lock_epoch != self.lock_epoch {
+        if state.lock_epoch != self.lock_epoch {
             return refused(stream, ErrCode::Denied, "grant revoked before delivery");
         }
         let Some(grant) = state
@@ -73,6 +73,9 @@ impl GrantReply {
             let value = grant.value.as_slice();
             let header = format_response(&Response::OkBytes(value.len()));
             let slices = [IoSlice::new(header.as_bytes()), IoSlice::new(value)];
+            if !state.origin_live(self.scope.registration()) {
+                return refused(stream, ErrCode::Denied, "grant revoked before delivery");
+            }
             return match send_counted(stream, &slices) {
                 Ok(sent) => {
                     let delivered = require_full(sent, header.len().saturating_add(value.len()));
@@ -92,6 +95,9 @@ impl GrantReply {
         } else {
             "status=granted".to_owned()
         };
+        if !state.origin_live(self.scope.registration()) {
+            return refused(stream, ErrCode::Denied, "grant revoked before delivery");
+        }
         success(header(stream, &Response::OkFields(&fields)), None)
     }
 }

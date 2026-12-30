@@ -8,8 +8,12 @@
 //! server-side `Request` grammar stays in the broker, which is the only thing
 //! that parses one.
 
-/// Protocol version. A mismatch is a hard error, never a downgrade.
+/// Protocol version for existing short clients. `opencode/plugins/secretsd.test.ts`
+/// reads this literal to keep the plugin in lockstep.
 pub const PROTOCOL_VERSION: u32 = 4;
+
+/// Version used by the Rust short client, including against a lease-capable daemon.
+pub const SHORT_PROTOCOL_VERSION: u32 = PROTOCOL_VERSION;
 
 /// Maximum accepted request frame and response payload. Requests never carry
 /// secret values, but replies must be bounded before allocating their payload.

@@ -81,6 +81,13 @@ impl Registry {
         if by_token
             .into_iter()
             .chain(by_name)
+            .any(RegistrationRow::leased)
+        {
+            return Err(Refusal::LeasedRegistration);
+        }
+        if by_token
+            .into_iter()
+            .chain(by_name)
             .any(|row| row.id > stamp)
         {
             return Err(Refusal::NewerRegistration);
@@ -116,14 +123,18 @@ impl Registry {
             return Ok(None);
         };
         let displaced = authorize_claim(row, &registration.root, checked)?;
-        let id = self.watermark.0.checked_add(1).ok_or(Refusal::Capacity)?;
+        if displaced.is_none()
+            && self
+                .sessions
+                .values()
+                .filter(|row| matches!(row.kind, RegistrationKind::Legacy))
+                .count()
+                >= self.legacy_limit
+        {
+            return Err(Refusal::LegacyCapacity);
+        }
         Ok(Some((
-            RegistrationRow {
-                id: RegistrationId(id),
-                registration,
-                kind: RegistrationKind::Legacy,
-                exported_epoch: None,
-            },
+            self.next_row(registration, RegistrationKind::Legacy)?,
             displaced,
         )))
     }
@@ -134,6 +145,9 @@ impl Registry {
         stamp: RegistrationId,
     ) -> Result<Option<&RegistrationRow>, Refusal> {
         let row = self.named(session);
+        if row.is_some_and(RegistrationRow::leased) {
+            return Err(Refusal::LeasedRegistration);
+        }
         if row.is_some_and(|row| row.id > stamp) {
             return Err(Refusal::NewerRegistration);
         }
