@@ -951,34 +951,42 @@ test.each(SWITCHES)("/%s stops the outgoing session's key holders, and what omp 
 
 test("a holder in omp's own process group stops alone, and the group is never signalled", async () => {
 	// omp is not its group's leader here: `sh` is, and it names the retired
-	// token file, so its group would qualify but for the guard.
+	// token file, so its group would qualify but for the guard. `setsid -f`
+	// starts the group outside this test runner's tree, whose environment
+	// names the token file of the session that runs it, so no process above
+	// the leader keeps it from the stop.
 	const dir = root();
-	const retired = join(dir, "retired.token");
-	const driver = join(dir, "driver.ts");
+	const [retired, driver, result, errors] = ["retired.token", "driver.ts", "result.json", "errors"].map((name) => join(dir, name));
+	const tag = fixtureTag();
 	writeFileSync(
 		driver,
 		[
+			`import { readFileSync, renameSync, writeFileSync } from "node:fs";`,
 			`import { humanTierGate, newHolderLedger, stopRetiredHolders } from ${JSON.stringify(join(import.meta.dir, "secretsd.ts"))};`,
+			"const leader = process.ppid;",
 			`humanTierGate.humanKeys = async () => new Set(["HUMAN_FIXTURE_KEY"]);`,
 			"const ledger = newHolderLedger();",
 			`ledger.retired.add(${JSON.stringify(retired)});`,
-			`const holder = Bun.spawn(["sh", "-c", "sleep 300 & wait"], { env: { PATH: process.env.PATH, SECRETSD_SESSION_TOKEN_FILE: ${JSON.stringify(retired)}, HUMAN_FIXTURE_KEY: "synthetic" }, stdio: ["ignore", "ignore", "ignore"] });`,
+			`const holder = Bun.spawn(["sh", "-c", "sleep 300 & wait"], { env: { PATH: process.env.PATH, SECRETSD_SESSION_TOKEN_FILE: ${JSON.stringify(retired)}, FIXTURE_TAG: ${JSON.stringify(tag)}, HUMAN_FIXTURE_KEY: "synthetic" }, stdio: ["ignore", "ignore", "ignore"] });`,
 			"const stop = await stopRetiredHolders(ledger);",
-			"process.stdout.write(JSON.stringify({ stop, holder: holder.pid, pgid: Number(require('node:fs').readFileSync('/proc/self/stat', 'utf8').split(') ')[1].split(' ')[2]) }));",
+			"const pgid = Number(readFileSync('/proc/self/stat', 'utf8').split(') ')[1].split(' ')[2]);",
+			`writeFileSync(${JSON.stringify(`${result}.part`)}, JSON.stringify({ stop, holder: holder.pid, pgid, leader }));`,
+			`renameSync(${JSON.stringify(`${result}.part`)}, ${JSON.stringify(result)});`,
 		].join("\n"),
 	);
-	const leader = Bun.spawn(["sh", "-c", `"${process.execPath}" "${driver}"; :`], {
-		env: { PATH: process.env.PATH ?? "/usr/bin:/bin", SECRETSD_SESSION_TOKEN_FILE: retired },
+	const start = Bun.spawn(["setsid", "-f", "sh", "-c", `"${process.execPath}" "${driver}" 2> "${errors}"; :`], {
+		env: { PATH: process.env.PATH ?? "/usr/bin:/bin", SECRETSD_SESSION_TOKEN_FILE: retired, FIXTURE_TAG: tag },
 		stdin: "ignore",
-		stdout: "pipe",
+		stdout: "ignore",
 		stderr: "ignore",
-		detached: true,
 	});
-	fixtureProcesses.push({ proc: leader, detached: true });
-	const out = JSON.parse(await new Response(leader.stdout).text()) as { stop: { processes: number[] }; holder: number; pgid: number };
-	expect(await leader.exited).toBe(0);
-	expect(out.pgid).toBe(leader.pid);
+	expect(await start.exited).toBe(0);
+	for (const deadline = Date.now() + 60_000; !existsSync(result) && Date.now() < deadline; ) await Bun.sleep(50);
+	if (!existsSync(result)) throw new Error(`the driver wrote no result: ${existsSync(errors) ? readFileSync(errors, "utf8") : "no error output"}`);
+	const out = JSON.parse(readFileSync(result, "utf8")) as { stop: { processes: number[] }; holder: number; pgid: number; leader: number };
+	expect(out.pgid).toBe(out.leader);
 	expect(out.stop.processes).toContain(out.holder);
+	expect(out.stop.processes).not.toContain(out.leader);
 	expect(running(out.holder)).toBe(false);
 });
 
@@ -1291,12 +1299,28 @@ test("a process read once as the stop ends is named in the notice and not signal
 	humanTierGate.humanKeys = async () => new Set(["HUMAN_FIXTURE_KEY"]);
 	const owner = await mountSession("session-a");
 	// A holder the kernel refuses to signal starts a child every 50 ms, so
-	// each look finds one it has not read before.
+	// each look finds one it has not read before. Under it, a process of
+	// another omp's identity does the same, and the stop reads none of its
+	// children as read once.
+	const dir = root();
+	const [script, foreign] = [join(dir, "holder.py"), join(dir, "foreign.token")];
+	const tag = fixtureTag();
+	writeFileSync(
+		script,
+		[
+			"import os, subprocess, time",
+			`subprocess.Popen(["sh", "-c", "while :; do sleep 300 & sleep 0.05; done"], env=dict(os.environ, SECRETSD_SESSION_TOKEN_FILE=${JSON.stringify(foreign)}, FIXTURE_TAG=${JSON.stringify(tag)}))`,
+			"while True:",
+			'    subprocess.Popen(["sleep", "300"])',
+			"    time.sleep(0.05)",
+		].join("\n"),
+	);
 	const holder = spawnFixture(
 		{ SECRETSD_SESSION_TOKEN_FILE: currentAnchor().state.tokenFile, HUMAN_FIXTURE_KEY: "synthetic" },
-		{ script: `exec python3 -c 'import subprocess, time\nwhile True:\n    subprocess.Popen(["sleep", "300"])\n    time.sleep(0.05)'` },
+		{ script: `exec python3 ${script}` },
 	);
 	await childOf(holder.pid);
+	await untilTagged(tag);
 	const kill = process.kill;
 	const spy = spyOn(process, "kill").mockImplementation(((pid: number, signal?: NodeJS.Signals | number) => {
 		if (pid === holder.pid) throw new Error("synthetic EPERM");
@@ -1308,7 +1332,7 @@ test("a process read once as the stop ends is named in the notice and not signal
 	} finally {
 		spy.mockRestore();
 	}
-	const unread = /; pid ([\d, ]+) started under a stopping process/.exec(notes.join("\n"))?.[1].split(", ").map(Number) ?? [];
+	const unread = /; pid ([\d, ]+) may hold them too/.exec(notes.join("\n"))?.[1].split(", ").map(Number) ?? [];
 	expect(unread.length).toBeGreaterThan(0);
 	for (const pid of unread) expect([rowOf(pid).ppid, running(pid)]).toEqual([holder.pid, true]);
 });
@@ -1550,9 +1574,9 @@ test("a process read once, under one that names another token file by its second
 		return kill.call(process, pid, signal);
 	}) as typeof process.kill);
 	// The first look after SIGTERM reads the worker under the holder, and its
-	// children only in the listing of /proc. Before the second look the
-	// worker changes identity.
-	let [parent, kept, held, looks, keptReads] = [0, 0, 0, 0, 0];
+	// children under the worker. Before the second look the worker changes
+	// identity.
+	let [parent, kept, held, looks, keptReads, readBefore] = [0, 0, 0, 0, 0, 0];
 	const readFileOf = procfs.readFile;
 	const fileSpy = spyOn(procfs, "readFile").mockImplementation(((path: string, encoding: BufferEncoding) => {
 		if (kept !== 0 && looks === 1 && path === `/proc/${kept}/environ`) keptReads++;
@@ -1567,9 +1591,7 @@ test("a process read once, under one that names another token file by its second
 			[parent, kept, held] = [parentPid, keptPid, heldPid].map((file) => Number(readFileSync(file, "utf8")));
 			expect(await eventually(() => carries(kept, "AGENT_FIXTURE_KEY=synthetic") && carries(held, "HUMAN_FIXTURE_KEY=synthetic"))).toBe(true);
 		} else if (looks === 2) {
-			// The listing's first read of the child, and its read of the
-			// environment.
-			expect(keptReads).toBe(2);
+			readBefore = keptReads;
 			expect(await Bun.spawn(["sh", "-c", 'printf "go\\n" > "$1"', "sh", gate]).exited).toBe(0);
 			expect(await eventually(() => carries(parent, `SECRETSD_SESSION_TOKEN_FILE=${foreign}`))).toBe(true);
 		}
@@ -1581,6 +1603,7 @@ test("a process read once, under one that names another token file by its second
 		ledger.retired.add(retired);
 		const stop = await stopRetiredHolders(ledger);
 		expect(looks).toBeGreaterThanOrEqual(2);
+		expect(readBefore).toBeGreaterThan(0);
 		expect(stop.processes).toContain(holder.pid);
 		expect(stop.processes).toContain(held);
 		expect(stop.processes).not.toContain(parent);
@@ -1637,6 +1660,272 @@ test("a process read once with a retired token file is taken at its second read 
 		expect(stop.processes).toContain(holder.pid);
 		expect(stop.processes).toContain(late.pid);
 		expect(await ended(late)).toBe(true);
+	} finally {
+		fileSpy.mockRestore();
+		dirSpy.mockRestore();
+	}
+});
+
+test("each process is read again just before its own signal, so one that changes identity while another is read keeps running", async () => {
+	const dir = root();
+	const [retired, foreign, gateA, gateB] = ["retired.token", "foreign.token", "gate-a", "gate-b"].map((name) => join(dir, name));
+	for (const gate of [gateA, gateB]) expect(await Bun.spawn(["mkfifo", gate]).exited).toBe(0);
+	// Two holders. Past its gate each execs under another omp's identity,
+	// without the key.
+	const [a, b] = [gateA, gateB].map((gate) =>
+		spawnFixture(
+			{ SECRETSD_SESSION_TOKEN_FILE: retired, HUMAN_FIXTURE_KEY: "synthetic" },
+			{ script: `read -r go < ${gate}; exec env -u HUMAN_FIXTURE_KEY SECRETSD_SESSION_TOKEN_FILE=${foreign} sleep 300` },
+		),
+	);
+	expect(await eventually(() => carries(a.pid, "HUMAN_FIXTURE_KEY=synthetic") && carries(b.pid, "HUMAN_FIXTURE_KEY=synthetic"))).toBe(true);
+	const [waiting, ready] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+	const ledger = newHolderLedger();
+	ledger.retired.add(retired);
+	Object.defineProperty(ledger, "latest", {
+		get: () => {
+			waiting.resolve();
+			return ready.promise;
+		},
+	});
+	// After the wait, the first read of either holder's environment returns
+	// only once the other holder has changed identity.
+	let checking = false;
+	let first: Bun.Subprocess | undefined;
+	const readFileOf = procfs.readFile;
+	const fileSpy = spyOn(procfs, "readFile").mockImplementation((async (path: string, encoding: BufferEncoding) => {
+		const read = [a, b].find((proc) => path === `/proc/${proc.pid}/environ`);
+		if (!checking || first || !read) return readFileOf(path, encoding);
+		first = read;
+		const text = await readFileOf(path, encoding);
+		const [other, gate] = read === a ? [b, gateB] : [a, gateA];
+		expect(await Bun.spawn(["sh", "-c", 'printf "go\\n" > "$1"', "sh", gate]).exited).toBe(0);
+		expect(await eventually(() => carries(other.pid, `SECRETSD_SESSION_TOKEN_FILE=${foreign}`))).toBe(true);
+		return text;
+	}) as typeof procfs.readFile);
+	try {
+		humanTierGate.humanKeys = async () => new Set(["HUMAN_FIXTURE_KEY"]);
+		const stopping = stopRetiredHolders(ledger);
+		await waiting.promise;
+		checking = true;
+		ready.resolve();
+		const stop = await stopping;
+		if (!first) throw new Error("the stop read neither holder's environment after its wait");
+		const other = first === a ? b : a;
+		expect(stop.processes).toContain(first.pid);
+		expect(stop.processes).not.toContain(other.pid);
+		expect(stop.unresolved).toEqual([]);
+		expect(await ended(first)).toBe(true);
+		expect(running(other.pid)).toBe(true);
+	} finally {
+		ready.resolve();
+		fileSpy.mockRestore();
+	}
+});
+
+test("a process whose parent exited is read up from the parent it has then: under a subreaper of another omp's identity it keeps running", async () => {
+	const dir = root();
+	const [retired, foreign, gate, script, holderPid, leafPid] = ["retired.token", "foreign.token", "gate", "subreaper.py", "holder", "leaf"].map((name) => join(dir, name));
+	expect(await Bun.spawn(["mkfifo", gate]).exited).toBe(0);
+	// A subreaper starts a holder, which starts a child holding only an
+	// agent-tier key. Past the gate the holder exits, its child moves to the
+	// subreaper, and the subreaper execs under another omp's identity.
+	writeFileSync(
+		script,
+		[
+			"import ctypes, os",
+			"libc = ctypes.CDLL(None, use_errno=True)",
+			"if libc.prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER",
+			'    raise OSError(ctypes.get_errno(), "PR_SET_CHILD_SUBREAPER")',
+			"holder = os.fork()",
+			"if holder == 0:",
+			`    script = 'env -u HUMAN_FIXTURE_KEY AGENT_FIXTURE_KEY=synthetic sleep 300 & echo "$!" > ${leafPid}; read -r go < ${gate}'`,
+			'    os.execve("/bin/sh", ["sh", "-c", script], dict(os.environ, HUMAN_FIXTURE_KEY="synthetic"))',
+			`with open(${JSON.stringify(holderPid)}, "w") as out:`,
+			"    out.write(str(holder))",
+			"os.waitpid(holder, 0)",
+			`os.execvpe("sleep", ["sleep", "300"], dict(os.environ, SECRETSD_SESSION_TOKEN_FILE=${JSON.stringify(foreign)}))`,
+		].join("\n"),
+	);
+	const tag = fixtureTag();
+	const subreaper = spawnFixture({ SECRETSD_SESSION_TOKEN_FILE: retired, FIXTURE_TAG: tag }, { detached: false, script: `exec python3 ${script}` });
+	const control = spawnFixture({ SECRETSD_SESSION_TOKEN_FILE: retired, HUMAN_FIXTURE_KEY: "synthetic" }, { script: "exec sleep 300" });
+	const written = (file: string) => existsSync(file) && readFileSync(file, "utf8").trim() !== "";
+	expect(await eventually(() => written(holderPid) && written(leafPid))).toBe(true);
+	const [holder, leaf] = [holderPid, leafPid].map((file) => Number(readFileSync(file, "utf8")));
+	expect(
+		await eventually(() => carries(holder, "HUMAN_FIXTURE_KEY=synthetic") && carries(leaf, "AGENT_FIXTURE_KEY=synthetic") && carries(control.pid, "HUMAN_FIXTURE_KEY=synthetic")),
+	).toBe(true);
+	expect([carries(leaf, "HUMAN_FIXTURE_KEY=synthetic"), rowOf(leaf).ppid, rowOf(holder).ppid]).toEqual([false, holder, subreaper.pid]);
+	const [leafStart, stale] = [rowOf(leaf).start, readFileSync(`/proc/${leaf}/stat`, "utf8")];
+	const [waiting, ready] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+	const ledger = newHolderLedger();
+	ledger.retired.add(retired);
+	Object.defineProperty(ledger, "latest", {
+		get: () => {
+			waiting.resolve();
+			return ready.promise;
+		},
+	});
+	// Once the holder has exited, the child's stat still names it until the
+	// stop reads the holder: the holder exits between those two reads.
+	let [moved, walked] = [false, false];
+	const readFileOf = procfs.readFile;
+	const fileSpy = spyOn(procfs, "readFile").mockImplementation(((path: string, encoding: BufferEncoding) => {
+		if (moved && path === `/proc/${holder}/stat`) walked = true;
+		return moved && !walked && path === `/proc/${leaf}/stat` ? Promise.resolve(stale) : readFileOf(path, encoding);
+	}) as typeof procfs.readFile);
+	try {
+		humanTierGate.humanKeys = async () => new Set(["HUMAN_FIXTURE_KEY"]);
+		const stopping = stopRetiredHolders(ledger);
+		try {
+			await waiting.promise;
+			expect(await Bun.spawn(["sh", "-c", 'printf "go\\n" > "$1"', "sh", gate]).exited).toBe(0);
+			expect(await eventually(() => carries(subreaper.pid, `SECRETSD_SESSION_TOKEN_FILE=${foreign}`) && rowOf(leaf).ppid === subreaper.pid)).toBe(true);
+			moved = true;
+		} finally {
+			ready.resolve();
+		}
+		const stop = await stopping;
+		expect(walked).toBe(true);
+		expect(stop.processes).toContain(control.pid);
+		expect(stop.processes).not.toContain(subreaper.pid);
+		expect(stop.processes).not.toContain(leaf);
+		expect(stop.unresolved).toEqual([]);
+		expect([running(leaf), rowOf(leaf).start]).toEqual([true, leafStart]);
+		expect(await ended(control)).toBe(true);
+	} finally {
+		fileSpy.mockRestore();
+	}
+});
+
+test("a process the stop cannot read just before its signal is reported and not signalled, and one it reads on a later try is signalled", async () => {
+	const dir = root();
+	const retired = join(dir, "retired.token");
+	const [once, always] = [0, 1].map(() => spawnFixture({ SECRETSD_SESSION_TOKEN_FILE: retired, HUMAN_FIXTURE_KEY: "synthetic" }, { script: "exec sleep 300" }));
+	expect(await eventually(() => carries(once.pid, "HUMAN_FIXTURE_KEY=synthetic") && carries(always.pid, "HUMAN_FIXTURE_KEY=synthetic"))).toBe(true);
+	const [waiting, ready] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+	const ledger = newHolderLedger();
+	ledger.retired.add(retired);
+	Object.defineProperty(ledger, "latest", {
+		get: () => {
+			waiting.resolve();
+			return ready.promise;
+		},
+	});
+	// After the wait, a read of either holder's environment fails without
+	// saying anything about the process: once for one, each time for the
+	// other.
+	let failing = false;
+	let onceReads = 0;
+	const readFileOf = procfs.readFile;
+	const fileSpy = spyOn(procfs, "readFile").mockImplementation(((path: string, encoding: BufferEncoding) => {
+		const fail = failing && (path === `/proc/${always.pid}/environ` || (path === `/proc/${once.pid}/environ` && onceReads++ === 0));
+		return fail ? Promise.reject(Object.assign(new Error("synthetic EMFILE"), { code: "EMFILE" })) : readFileOf(path, encoding);
+	}) as typeof procfs.readFile);
+	try {
+		humanTierGate.humanKeys = async () => new Set(["HUMAN_FIXTURE_KEY"]);
+		const stopping = stopRetiredHolders(ledger);
+		await waiting.promise;
+		failing = true;
+		ready.resolve();
+		const stop = await stopping;
+		expect(onceReads).toBe(2);
+		expect(stop.processes).toContain(once.pid);
+		expect(stop.processes).not.toContain(always.pid);
+		expect(stop.unresolved).toEqual([always.pid]);
+		expect(await ended(once)).toBe(true);
+		expect(running(always.pid)).toBe(true);
+	} finally {
+		ready.resolve();
+		fileSpy.mockRestore();
+	}
+});
+
+test("a process the stop could not read before one signal, and signalled at a later one, is not reported", async () => {
+	const dir = root();
+	const retired = join(dir, "retired.token");
+	// A holder the kernel refuses to signal, with a child that holds its key.
+	const holder = spawnFixture({ SECRETSD_SESSION_TOKEN_FILE: retired, HUMAN_FIXTURE_KEY: "synthetic" }, { script: "sleep 300 & wait" });
+	const child = await childOf(holder.pid);
+	expect(await eventually(() => carries(child, "HUMAN_FIXTURE_KEY=synthetic"))).toBe(true);
+	const [waiting, ready] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+	const ledger = newHolderLedger();
+	ledger.retired.add(retired);
+	Object.defineProperty(ledger, "latest", {
+		get: () => {
+			waiting.resolve();
+			return ready.promise;
+		},
+	});
+	const kill = process.kill;
+	const killSpy = spyOn(process, "kill").mockImplementation(((pid: number, signal?: NodeJS.Signals | number) => {
+		if (pid === holder.pid) throw new Error("synthetic EPERM");
+		return kill.call(process, pid, signal);
+	}) as typeof process.kill);
+	// After the wait, the child's environment fails three reads in a row,
+	// each try the stop makes before one signal.
+	let failures: number | undefined;
+	const readFileOf = procfs.readFile;
+	const fileSpy = spyOn(procfs, "readFile").mockImplementation(((path: string, encoding: BufferEncoding) => {
+		if (failures === undefined || failures === 3 || path !== `/proc/${child}/environ`) return readFileOf(path, encoding);
+		failures++;
+		return Promise.reject(Object.assign(new Error("synthetic EMFILE"), { code: "EMFILE" }));
+	}) as typeof procfs.readFile);
+	try {
+		humanTierGate.humanKeys = async () => new Set(["HUMAN_FIXTURE_KEY"]);
+		const stopping = stopRetiredHolders(ledger);
+		await waiting.promise;
+		failures = 0;
+		ready.resolve();
+		const stop = await stopping;
+		expect(failures).toBe(3);
+		expect(stop.processes).toContain(child);
+		expect(stop.unresolved).toEqual([]);
+		expect(await eventually(() => !running(child))).toBe(true);
+	} finally {
+		ready.resolve();
+		fileSpy.mockRestore();
+		killSpy.mockRestore();
+	}
+});
+
+test("a new process the listing of /proc shows with a retired token file is read once only if a checked read names it too", async () => {
+	const dir = root();
+	const retired = join(dir, "retired.token");
+	const control = spawnFixture({ SECRETSD_SESSION_TOKEN_FILE: retired, HUMAN_FIXTURE_KEY: "synthetic" }, { script: "exec sleep 300" });
+	expect(await eventually(() => carries(control.pid, "HUMAN_FIXTURE_KEY=synthetic"))).toBe(true);
+	// The second listing of /proc shows a new process that holds a key and
+	// names no token file. The listing's first read of its environment, which
+	// nothing ties to that process, shows the retired token file.
+	let outsider: Bun.Subprocess | undefined;
+	let [listings, faked] = [0, false];
+	const readFileOf = procfs.readFile;
+	const fileSpy = spyOn(procfs, "readFile").mockImplementation(((path: string, encoding: BufferEncoding) => {
+		if (!outsider || faked || path !== `/proc/${outsider.pid}/environ`) return readFileOf(path, encoding);
+		faked = true;
+		return Promise.resolve(`SECRETSD_SESSION_TOKEN_FILE=${retired}\0`);
+	}) as typeof procfs.readFile);
+	const readdirOf = procfs.readdir;
+	const dirSpy = spyOn(procfs, "readdir").mockImplementation((async (path: string) => {
+		if (path === "/proc" && ++listings === 2) {
+			const started = spawnFixture({ HUMAN_FIXTURE_KEY: "synthetic" }, { script: "exec sleep 300" });
+			expect(await eventually(() => carries(started.pid, "HUMAN_FIXTURE_KEY=synthetic"))).toBe(true);
+			outsider = started;
+		}
+		return readdirOf(path);
+	}) as typeof procfs.readdir);
+	try {
+		humanTierGate.humanKeys = async () => new Set(["HUMAN_FIXTURE_KEY"]);
+		const ledger = newHolderLedger();
+		ledger.retired.add(retired);
+		const stop = await stopRetiredHolders(ledger);
+		if (!outsider) throw new Error("the second listing of /proc did not start the outsider");
+		expect(faked).toBe(true);
+		expect(stop.processes).toContain(control.pid);
+		expect(stop.processes).not.toContain(outsider.pid);
+		expect(stop.unresolved).toEqual([]);
+		expect(running(outsider.pid)).toBe(true);
 	} finally {
 		fileSpy.mockRestore();
 		dirSpy.mockRestore();

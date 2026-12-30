@@ -436,24 +436,31 @@ request → pending → decrypting → granted ──(session end | lock | its o
     see.
   - The first look reads each process that the listing of `/proc` or the
     walk down omp's tree shows; the two run at once, so a process can show
-    in only one.
+    in only one. From it the stop takes the holders and their groups.
   - SIGTERM, then SIGKILL after one second to whatever is left, including
-    processes forked meanwhile and new processes that name a retired token
-    file. Such a process is read in two looks, at least 100 ms apart,
-    before the stop takes it, because between fork and exec a child still
-    shows its parent's environment. The second read finds it by pid and
-    start time, also after its parent exited. There a human-tier key takes
-    it also without the token file, since the first read showed where it
-    came from; under a process that names a token file not retired, only a
+    each process under a stopping one and each new process that names a
+    retired token file. Such a process is read in two looks, at least 100 ms
+    apart, before the stop takes it, because between fork and exec a child
+    still shows its parent's environment. The second read finds it by pid
+    and start time, also after its parent exited. There a human-tier key
+    takes it also without the token file, if the first read named a retired
+    one; under a process that names a token file not retired, only a
     holder's evidence takes it. A notice names only the signals the kernel
     accepted, each process still running after SIGKILL, and each process
-    the stop read only once before it ended, which it did not signal.
+    the stop did not signal because it could not read it again: read only
+    once before the stop ended, or unreadable just before its signal.
   - omp starts a stopped MCP server again at once, with the token file in
     use then. So a stop sends no signal until the broker steps of the
     latest re-key, which register that identity, are done. That wait can
-    be long, so after it the stop reads each process again, and leaves out
-    each one that names a token file not retired by then, or runs under one
-    and shows no holder's evidence itself.
+    be long, so after it the stop reads each process again just before its
+    own signal, and the processes above it from the parent it has then. It
+    leaves out each one that names a token file not retired by then, or
+    runs under one and shows no holder's evidence itself.
+  - A read of `/proc` that fails without saying the process is gone or
+    cannot be read by this uid (out of file descriptors, for example) is
+    tried three times, 100 ms apart. A process still unread then just
+    before its signal is not signalled and the notice names it; any other
+    such read ends the stop with a warning.
   - Re-keys that overlap share stops: one runs and one waits. Each covers
     the token files retired when it starts; one a later re-key retires waits
     for that re-key's broker steps. A re-key waits for its stop at most 25
