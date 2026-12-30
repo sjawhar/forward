@@ -1723,7 +1723,58 @@ test("each process is read again just before its own signal, so one that changes
 	}
 });
 
-test("a process whose parent exited is read up from the parent it has then: under a subreaper of another omp's identity it keeps running", async () => {
+test("a process that changes identity while the stop reads the processes above it keeps running", async () => {
+	const dir = root();
+	const [retired, foreign, gate] = ["retired.token", "foreign.token", "gate"].map((name) => join(dir, name));
+	expect(await Bun.spawn(["mkfifo", gate]).exited).toBe(0);
+	const tag = fixtureTag();
+	// A holder the kernel refuses to signal, in a group it made, with a child
+	// that holds no key. Past its gate the child execs under another omp's
+	// identity.
+	const holder = spawnFixture(
+		{ SECRETSD_SESSION_TOKEN_FILE: retired, HUMAN_FIXTURE_KEY: "synthetic" },
+		{ script: `env -u HUMAN_FIXTURE_KEY FIXTURE_TAG=${tag} sh -c 'read -r go < ${gate}; exec env SECRETSD_SESSION_TOKEN_FILE=${foreign} sleep 300' & wait` },
+	);
+	const child = (await untilTagged(tag))[0];
+	expect([rowOf(child).ppid, carries(child, `SECRETSD_SESSION_TOKEN_FILE=${retired}`)]).toEqual([holder.pid, true]);
+	// Once the stop has tried to signal the holder, its next read of the
+	// holder's environment, a step of the walk up from the child, returns
+	// only once the child has changed identity.
+	let tried = false;
+	let changed = false;
+	const kill = process.kill;
+	const killSpy = spyOn(process, "kill").mockImplementation(((pid: number, signal?: NodeJS.Signals | number) => {
+		if (pid !== holder.pid) return kill.call(process, pid, signal);
+		tried = true;
+		throw new Error("synthetic EPERM");
+	}) as typeof process.kill);
+	const readFileOf = procfs.readFile;
+	const fileSpy = spyOn(procfs, "readFile").mockImplementation((async (path: string, encoding: BufferEncoding) => {
+		if (tried && !changed && path === `/proc/${holder.pid}/environ`) {
+			expect(await Bun.spawn(["sh", "-c", 'printf "go\\n" > "$1"', "sh", gate]).exited).toBe(0);
+			changed = await eventually(() => carries(child, `SECRETSD_SESSION_TOKEN_FILE=${foreign}`));
+		}
+		return readFileOf(path, encoding);
+	}) as typeof procfs.readFile);
+	try {
+		humanTierGate.humanKeys = async () => new Set(["HUMAN_FIXTURE_KEY"]);
+		const ledger = newHolderLedger();
+		ledger.retired.add(retired);
+		const stop = await stopRetiredHolders(ledger);
+		expect(changed).toBe(true);
+		expect(stop.processes).toEqual([]);
+		expect(stop.unresolved).toEqual([]);
+		expect(running(child)).toBe(true);
+	} finally {
+		fileSpy.mockRestore();
+		killSpy.mockRestore();
+	}
+});
+
+test.each([
+	["the parent that exited", false],
+	["its old parent's pid, which another process has now", true],
+] as const)("a process whose stat still names %s is read up from the parent it has then: under a subreaper of another omp's identity it keeps running", async (_named, reused) => {
 	const dir = root();
 	const [retired, foreign, gate, script, holderPid, leafPid] = ["retired.token", "foreign.token", "gate", "subreaper.py", "holder", "leaf"].map((name) => join(dir, name));
 	expect(await Bun.spawn(["mkfifo", gate]).exited).toBe(0);
@@ -1750,6 +1801,8 @@ test("a process whose parent exited is read up from the parent it has then: unde
 	const tag = fixtureTag();
 	const subreaper = spawnFixture({ SECRETSD_SESSION_TOKEN_FILE: retired, FIXTURE_TAG: tag }, { detached: false, script: `exec python3 ${script}` });
 	const control = spawnFixture({ SECRETSD_SESSION_TOKEN_FILE: retired, HUMAN_FIXTURE_KEY: "synthetic" }, { script: "exec sleep 300" });
+	// A process of no identity under omp, which the walk up passes.
+	const other = reused ? spawnFixture({}, { detached: false, script: "exec sleep 300" }) : undefined;
 	const written = (file: string) => existsSync(file) && readFileSync(file, "utf8").trim() !== "";
 	expect(await eventually(() => written(holderPid) && written(leafPid))).toBe(true);
 	const [holder, leaf] = [holderPid, leafPid].map((file) => Number(readFileSync(file, "utf8")));
@@ -1757,7 +1810,14 @@ test("a process whose parent exited is read up from the parent it has then: unde
 		await eventually(() => carries(holder, "HUMAN_FIXTURE_KEY=synthetic") && carries(leaf, "AGENT_FIXTURE_KEY=synthetic") && carries(control.pid, "HUMAN_FIXTURE_KEY=synthetic")),
 	).toBe(true);
 	expect([carries(leaf, "HUMAN_FIXTURE_KEY=synthetic"), rowOf(leaf).ppid, rowOf(holder).ppid]).toEqual([false, holder, subreaper.pid]);
-	const [leafStart, stale] = [rowOf(leaf).start, readFileSync(`/proc/${leaf}/stat`, "utf8")];
+	const leafStart = rowOf(leaf).start;
+	// The child's stat as the stop may read it once the holder has exited:
+	// naming the holder, or a process that has the holder's pid by then.
+	const named = other?.pid ?? holder;
+	const stat = readFileSync(`/proc/${leaf}/stat`, "utf8");
+	const fields = stat.slice(stat.lastIndexOf(") ") + 2).split(" ");
+	fields[1] = String(named);
+	const stale = stat.slice(0, stat.lastIndexOf(") ") + 2) + fields.join(" ");
 	const [waiting, ready] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
 	const ledger = newHolderLedger();
 	ledger.retired.add(retired);
@@ -1767,12 +1827,13 @@ test("a process whose parent exited is read up from the parent it has then: unde
 			return ready.promise;
 		},
 	});
-	// Once the holder has exited, the child's stat still names it until the
-	// stop reads the holder: the holder exits between those two reads.
+	// Once the holder has exited, the child's stat names `named` until the
+	// stop reads that process: as if the holder exited, and its pid came to
+	// name another process, between those two reads.
 	let [moved, walked] = [false, false];
 	const readFileOf = procfs.readFile;
 	const fileSpy = spyOn(procfs, "readFile").mockImplementation(((path: string, encoding: BufferEncoding) => {
-		if (moved && path === `/proc/${holder}/stat`) walked = true;
+		if (moved && path === `/proc/${named}/stat`) walked = true;
 		return moved && !walked && path === `/proc/${leaf}/stat` ? Promise.resolve(stale) : readFileOf(path, encoding);
 	}) as typeof procfs.readFile);
 	try {
@@ -1885,6 +1946,43 @@ test("a process the stop could not read before one signal, and signalled at a la
 		expect(await eventually(() => !running(child))).toBe(true);
 	} finally {
 		ready.resolve();
+		fileSpy.mockRestore();
+		killSpy.mockRestore();
+	}
+});
+
+test("a holder the stop signalled once and cannot read just before SIGKILL is reported as still running, not as never signalled", async () => {
+	const dir = root();
+	const retired = join(dir, "retired.token");
+	// A holder that ignores SIGTERM.
+	const holder = spawnFixture({ SECRETSD_SESSION_TOKEN_FILE: retired, HUMAN_FIXTURE_KEY: "synthetic" }, { script: "trap '' TERM; exec sleep 300" });
+	expect(await eventually(() => existsSync(`/proc/${holder.pid}/comm`) && readFileSync(`/proc/${holder.pid}/comm`, "utf8") === "sleep\n")).toBe(true);
+	// Once the holder has its SIGTERM, each read of its environment fails
+	// without saying anything about the process.
+	let failures: number | undefined;
+	const kill = process.kill;
+	const killSpy = spyOn(process, "kill").mockImplementation(((pid: number, signal?: NodeJS.Signals | number) => {
+		const sent = kill.call(process, pid, signal);
+		if (pid === holder.pid && signal === "SIGTERM") failures = 0;
+		return sent;
+	}) as typeof process.kill);
+	const readFileOf = procfs.readFile;
+	const fileSpy = spyOn(procfs, "readFile").mockImplementation(((path: string, encoding: BufferEncoding) => {
+		if (failures === undefined || path !== `/proc/${holder.pid}/environ`) return readFileOf(path, encoding);
+		failures++;
+		return Promise.reject(Object.assign(new Error("synthetic EMFILE"), { code: "EMFILE" }));
+	}) as typeof procfs.readFile);
+	try {
+		humanTierGate.humanKeys = async () => new Set(["HUMAN_FIXTURE_KEY"]);
+		const ledger = newHolderLedger();
+		ledger.retired.add(retired);
+		const stop = await stopRetiredHolders(ledger);
+		expect(failures).toBe(3);
+		expect(stop.processes).toEqual([holder.pid]);
+		expect(stop.survivors).toEqual([holder.pid]);
+		expect(stop.unresolved).toEqual([]);
+		expect(running(holder.pid)).toBe(true);
+	} finally {
 		fileSpy.mockRestore();
 		killSpy.mockRestore();
 	}
@@ -2100,6 +2198,47 @@ test("under a process the stop must not touch, only a holder stops: not the rest
 	expect(stop.processes).toEqual([holder]);
 	expect(running(holder)).toBe(false);
 	expect([leader.pid, member, plain, child].map(running)).toEqual([true, true, true, true]);
+});
+
+test("a child read once under a holder that runs under a process the stop must not touch keeps running after the holder's signal moves it", async () => {
+	const dir = root();
+	const retired = join(dir, "retired.token");
+	const [holderTag, childTag] = [fixtureTag(), fixtureTag()];
+	// A nested omp's process starts a holder of the retired identity, whose
+	// child holds no key. All run in omp's own process group, so the child is
+	// in no group the stop takes: the stop reads it first as a process under
+	// the holder, and may take it only a look after the holder's signal.
+	spawnFixture(
+		{ SECRETSD_SESSION_TOKEN_FILE: join(dir, "nested.token") },
+		{
+			detached: false,
+			script: `env SECRETSD_SESSION_TOKEN_FILE=${retired} HUMAN_FIXTURE_KEY=synthetic FIXTURE_TAG=${holderTag} sh -c "env -u HUMAN_FIXTURE_KEY -u SECRETSD_SESSION_TOKEN_FILE FIXTURE_TAG=${childTag} sleep 300 & wait" & wait`,
+		},
+	);
+	const [holder, child] = [(await untilTagged(holderTag))[0], (await untilTagged(childTag))[0]];
+	expect(rowOf(child).ppid).toBe(holder);
+	humanTierGate.humanKeys = async () => new Set(["HUMAN_FIXTURE_KEY"]);
+	const ledger = newHolderLedger();
+	ledger.retired.add(retired);
+	// The holder's SIGTERM returns once its child has moved to another
+	// parent, as on a host where the holder exits at once.
+	let moved = false;
+	const kill = process.kill;
+	const killSpy = spyOn(process, "kill").mockImplementation(((pid: number, signal?: NodeJS.Signals | number) => {
+		const sent = kill.call(process, pid, signal);
+		if (pid === holder && signal === "SIGTERM") {
+			for (const deadline = Date.now() + 10_000; rowOf(child).ppid === holder && Date.now() < deadline; );
+			moved = rowOf(child).ppid !== holder;
+		}
+		return sent;
+	}) as typeof process.kill);
+
+	const stop = await stopRetiredHolders(ledger).finally(() => killSpy.mockRestore());
+
+	expect(moved).toBe(true);
+	expect(stop.processes).toEqual([holder]);
+	expect(stop.unresolved).toEqual([]);
+	expect(running(child)).toBe(true);
 });
 
 test("the first look reads each process the walk down omp's tree or the listing of /proc shows", async () => {

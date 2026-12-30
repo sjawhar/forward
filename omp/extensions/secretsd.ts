@@ -451,14 +451,15 @@ export type HolderLedger = {
 
 /// What one stop did. `processes` are the pids it signalled, each with at
 /// least one signal the kernel accepted; `survivors` are pids of processes it
-/// meant to stop that still ran after SIGKILL's grace; `unresolved` are pids
-/// of processes it did not signal because it could not read them again: read
-/// once, under a process it stopped or naming a retired token file, as it
-/// returned, or unreadable just before their signal. `unlisted` is why the
-/// names it used may be incomplete: the latest `secrets list` failed, or no
-/// list named a key and the one session start began failed or did not finish.
-/// `fallback` says no human-tier name was known then, so every descendant
-/// naming a retired token file counted as a holder.
+/// meant to stop that still ran after SIGKILL's grace, also one it signalled
+/// before and could not read again just before a later signal; `unresolved`
+/// are pids of processes it never signalled because it could not read them
+/// again: read once, under a process it stopped or naming a retired token
+/// file, as it returned, or unreadable just before their signal. `unlisted` is
+/// why the names it used may be incomplete: the latest `secrets list` failed,
+/// or no list named a key and the one session start began failed or did not
+/// finish. `fallback` says no human-tier name was known then, so every
+/// descendant naming a retired token file counted as a holder.
 export type HolderStop = { processes: number[]; survivors: number[]; unresolved: number[]; unlisted?: string; fallback: boolean };
 
 export function newHolderLedger(): HolderLedger {
@@ -677,11 +678,14 @@ export function signalSame(row: ProcessRow, signal: NodeJS.Signals): boolean {
 /// again at once, with the token file of the identity in use then, so the
 /// stop signals only once the latest re-key's broker steps, which register
 /// that identity, are done. That wait can be long, so after it the stop reads
-/// each process again just before its own signal, and the processes above it
-/// from the parent it has then, and leaves out each one that names a token
-/// file not retired by then, or runs under one and shows no holder's evidence
-/// itself. It signals each process before the processes above it, so one that
-/// exits on its signal moves no child the stop has yet to read.
+/// each process again just before its own signal: first the processes above
+/// it, from the parent it has then, each checked once read to be the parent
+/// of the process below it still, then the process itself, so one that
+/// changed identity meanwhile is judged as it is now. It leaves out each one
+/// that names a token file not retired by then, or runs under one and shows
+/// no holder's evidence itself. A process the stop saw under such a process
+/// stays so until it ends, and so does each process under it then: a signal
+/// that ends a process between them moves them to another parent.
 ///
 /// The first look reads each process the listing of `/proc` or the walk down
 /// omp's tree shows: the two run at once, so a process may show in only one.
@@ -698,16 +702,22 @@ export function signalSame(row: ProcessRow, signal: NodeJS.Signals): boolean {
 ///
 /// A read of `/proc` that fails without saying the process is gone or cannot
 /// be read by this uid (out of file descriptors, say) is tried again, up to
-/// `PROC_TRIES` times. A process still unread then, or whose walk up keeps
-/// losing a parent, just before its signal is not signalled, and the stop
-/// reports it; any other such read makes the stop fail.
+/// `PROC_TRIES` times; the read of `stat` just before a signal is tried once,
+/// so that nothing runs between it and the signal. A process still unread
+/// then, or whose walk up keeps losing a parent, just before its signal is
+/// not signalled, and the stop reports it, as running if it signalled it
+/// before; any other such read makes the stop fail.
 ///
 /// The stop sees a process only while it is omp's descendant or names a
 /// retired token file. One that leaves omp's tree with no token file in its
 /// environment before the stop sees it keeps running: a child forked on
-/// SIGTERM whose parent exits at once, say. A process that read a key can also
-/// copy it anywhere, so no stop takes a key back from a process that means to
-/// keep it.
+/// SIGTERM whose parent exits at once, say. The stop records a process as
+/// under one naming a token file not retired when it walks up from it, with
+/// what runs under it then: a child such a process starts after that walk,
+/// and that its exit moves before the stop reads the child there, is judged
+/// by the parent it has by then. A process that read a key can also copy it
+/// anywhere, so no stop takes a key back from a process that means to keep
+/// it.
 ///
 /// It finds descendants through `/proc/<pid>/task/<tid>/children`
 /// (CONFIG_PROC_CHILDREN), and throws on a kernel without it.
@@ -784,30 +794,37 @@ export async function stopRetiredHolders(ledger: HolderLedger, retired: Readonly
 	// look that read it, and whether it ran under a process the stop ends.
 	const pending = new Map<string, { row: ProcessRow; look: number; under: boolean }>();
 	let looks = 0;
-	// Whether the stop may take `row` by the environment just read: not if it
-	// names a token file not retired, and under a process that does, only for
-	// what it shows itself (a human-tier key; in the fallback, a retired token
-	// file; an unreadable environment, this uid). It reads each process above
-	// `row` up to omp's own, from the parent `row` has now. One that exits
-	// during the walk moves `row` to another parent, so the walk starts again;
-	// after `PROC_TRIES` walks the stop cannot tell, and returns nothing.
-	const confirm = async (row: ProcessRow, environ: string[] | "unreadable"): Promise<boolean | undefined> => {
-		const marker = Array.isArray(environ) ? markerOf(environ) : undefined;
-		if (marker !== undefined && !retired.has(marker)) return false;
-		if (Array.isArray(environ) ? holdsKey(environ) || (fallback && marker !== undefined) : (await realUid(row.pid)) === uid) return true;
+	// Each process the stop saw under one naming a token file not retired, by
+	// `${pid}:${start}`, and each process under it then. A signal that ends a
+	// process between them moves them to another parent; the stop still takes
+	// them only for what they show themselves.
+	const foreign = new Set<string>();
+	// Whether `row` runs under a process naming a token file not retired: one
+	// the stop saw so before, or one the walk up finds. The walk reads each
+	// process above `row` up to omp's own, from the parent `row` has now, and
+	// after each read checks that the process below still has that parent, so
+	// a pid that names another process by then does not count. A process that
+	// exits during the walk moves the one below it to another parent, so the
+	// walk starts again; after `PROC_TRIES` walks the stop cannot tell, and
+	// returns nothing. An ended `row` has none.
+	const foreignAbove = async (row: ProcessRow): Promise<boolean | undefined> => {
+		if (foreign.has(keyOf(row))) return true;
 		for (let walks = 0; walks < PROC_TRIES; walks++) {
-			const now = await readRow(row.pid);
-			if (now?.start !== row.start) return false;
-			let pid = now.ppid;
-			while (pid > 1 && pid !== process.pid) {
-				const above = await readRow(pid);
-				const named = above && (await readEnviron(above));
-				if (!above || named === "gone") break;
-				const mark = Array.isArray(named) ? markerOf(named) : undefined;
-				if (mark !== undefined && !retired.has(mark)) return false;
-				pid = above.ppid;
+			let below = await readRow(row.pid);
+			if (below?.start !== row.start) return false;
+			while (below.ppid > 1 && below.ppid !== process.pid) {
+				const above = await readRow(below.ppid);
+				const environ = above && (await readEnviron(above));
+				const again = above && (await readRow(below.pid));
+				if (!above || environ === "gone" || again?.start !== below.start || again.ppid !== above.pid) break;
+				const marker = Array.isArray(environ) ? markerOf(environ) : undefined;
+				if (marker !== undefined && !retired.has(marker)) {
+					foreign.add(keyOf(row));
+					return true;
+				}
+				below = above;
 			}
-			if (pid <= 1 || pid === process.pid) return true;
+			if (below.ppid <= 1 || below.ppid === process.pid) return false;
 		}
 		return undefined;
 	};
@@ -847,39 +864,43 @@ export async function stopRetiredHolders(ledger: HolderLedger, retired: Readonly
 	for (const [pid, row] of await under(tracked.keys())) tracked.set(pid, row);
 
 	// What the kernel accepted a signal for, and what the stop could not read
-	// just before a signal.
+	// just before a signal and never signalled.
 	const signalled = new Set<number>();
 	const unread = new Set<number>();
 	// `live` holds the current row of each tracked process still running.
 	let live = new Map(tracked);
 	// Reads each process again just before its own signal, once the latest
 	// re-key's broker steps are done, and again if a later re-key came
-	// meanwhile. A process the stop may no longer take leaves `tracked`, and so
-	// does one it cannot read, which it reports. Each process comes before
-	// the processes above it: a process that exits on its signal moves each
-	// child to another parent, out from under a process that may keep the
-	// child from the stop.
+	// meanwhile: first the processes above it, then its own environment, so
+	// one that changed identity during the walk is judged as it is now. A
+	// process the stop may no longer take leaves `tracked`, and so does one it
+	// cannot read, which it reports; one it signalled before stays, and counts
+	// as running until a look finds it ended.
 	const send = async (rows: Iterable<ProcessRow>, signal: NodeJS.Signals) => {
-		const batch = new Map([...rows].map((row) => [row.pid, row]));
-		const depth = (row: ProcessRow) => {
-			let above = 0;
-			for (let parent = batch.get(row.ppid); parent && above < batch.size; parent = batch.get(parent.ppid)) above++;
-			return above;
-		};
-		for (const row of [...batch.values()].sort((a, b) => depth(b) - depth(a))) {
+		for (const row of [...rows]) {
 			let take: boolean | undefined;
 			try {
 				for (let latest: Promise<unknown> | undefined; latest !== ledger.latest; ) {
 					await (latest = ledger.latest);
+					const above = await foreignAbove(row);
+					// Its signal may end `row`, which moves what runs under it
+					// to another parent.
+					if (above) for (const below of (await descendantRows([row.pid])).values()) foreign.add(keyOf(below));
 					const environ = await readEnviron(row);
-					take = environ !== "gone" && (await confirm(row, environ));
+					const marker = Array.isArray(environ) ? markerOf(environ) : undefined;
+					// What it shows itself: a human-tier key; in the fallback, a
+					// retired token file; an unreadable environment, this uid.
+					const shows = Array.isArray(environ)
+						? holdsKey(environ) || (fallback && marker !== undefined)
+						: environ === "unreadable" && (await realUid(row.pid)) === uid;
+					take = environ !== "gone" && (marker === undefined || retired.has(marker)) && (shows || (above === undefined ? undefined : !above));
 				}
 				if (take && signalSame(row, signal)) signalled.add(row.pid);
 			} catch {
 				take = undefined;
 			}
 			if (take) unread.delete(row.pid);
-			else {
+			else if (take === false || !signalled.has(row.pid)) {
 				tracked.delete(row.pid);
 				live.delete(row.pid);
 				if (take === undefined) unread.add(row.pid);
