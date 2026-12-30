@@ -404,6 +404,17 @@ request → pending → decrypting → granted ──(session end | lock | its o
 - Retirement aborts in-flight requests, unlinks the token file, then sends
   `UNREGISTER` for the anchor's exact name. Owner shutdown uses one
   one-second deadline for the handshake and command.
+- A grant cannot take back a value a process already read. So when the omp
+  owner's session ID changes (`/new`, `/resume`, `/fork`), the extension
+  registers the next identity, then stops each process whose environment
+  names the retired token file and holds a variable named like a human-tier
+  key (`secrets list`), with its process group when that group's leader is
+  also one of them. SIGTERM, then SIGKILL after one second. If `secrets list`
+  fails, every process naming the retired token file stops. omp starts a
+  stopped MCP server again under the next identity, and that start needs the
+  next session's own grant. Processes holding only agent-tier keys keep
+  running. This needs `/proc`; elsewhere the extension warns that nothing was
+  stopped. `secrets lock` does not stop holders.
 - `/restart` replaces the omp image in the same PID, leaving the registered
   holder alive. If shutdown gets no reply within one second and the broker
   never applies `UNREGISTER`, processes in that tree that read the old token

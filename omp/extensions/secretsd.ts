@@ -21,6 +21,10 @@
  * - exposes the bundled using-secrets skill
  * - on owner shutdown, aborts requests and removes the token file before
  *   attempting to unregister that anchor
+ * - on a re-key (/new, /resume, /fork), also stops every process that holds a
+ *   human-tier key under the retired identity, so an MCP server the previous
+ *   session started cannot answer the next one from a key it already read
+ *   (see `stopRetiredHolders`)
  *
  * omp mints UUIDv7 session IDs, which fit SESSION_ID_PATTERN with the suffix.
  *
@@ -47,7 +51,8 @@
  */
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { randomBytes } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import { readdir, readFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -267,7 +272,9 @@ export function refreshBrokerIdentity(): void {
 /// so it is true when ANY session holds the key.
 export type KeyStatus = { tier: string } | { error: string };
 
-/// The two facts `secrets_request` needs before it may ask secretsd for a key.
+/// What this extension reads about tiers: the two facts `secrets_request`
+/// needs before it may ask secretsd for a key, and the human-tier names a
+/// re-key needs.
 ///
 /// An agent's request for a human-tier key is refused here and never reaches
 /// the daemon. The daemon's only prompt for such a key is a YubiKey blink, and
@@ -283,10 +290,14 @@ export type KeyStatus = { tier: string } | { error: string };
 /// inbox and grants the key to the session that asked, so the refusal names its
 /// `agent-secrets` command, or, for a process with no broker identity
 /// (`agent-secrets identity --source` exits 1), how to relaunch the session.
-/// Tests replace both members.
+/// Tests replace every member.
 export type HumanTierGate = {
 	status(key: string): Promise<KeyStatus>;
 	brokerIdentity(): Promise<boolean>;
+	/// Every human-tier name `secrets list` reports, which a re-key needs to
+	/// tell a process holding a granted key from one holding none
+	/// (`stopRetiredHolders`). `secrets list` never contacts the daemon.
+	humanKeys(): Promise<ReadonlySet<string> | { error: string }>;
 };
 
 async function run(argv: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
@@ -323,6 +334,22 @@ export const defaultHumanTierGate: HumanTierGate = {
 			return (await run(["agent-secrets", "identity", "--source"])).code === 0;
 		} catch {
 			return false;
+		}
+	},
+	async humanKeys() {
+		try {
+			const { code, stdout, stderr } = await run(["secrets", "list"]);
+			if (code !== 0) return { error: stderr.trim().split("\n")[0] || `secrets list exited ${code}` };
+			// `KEY  (human tier: <source>)`, with `; ALSO agent tier ...` when
+			// both tiers hold the name: a grant still releases it.
+			const names = new Set<string>();
+			for (const line of stdout.split("\n")) {
+				const match = /^(\S+)\s+\(human tier:/.exec(line);
+				if (match) names.add(match[1]);
+			}
+			return names;
+		} catch (error) {
+			return { error: String(error) };
 		}
 	},
 };
@@ -363,6 +390,176 @@ export function brokerOnlyGuidance(key: string, sessionID: string, registered: b
 		`refused: ${key} is human tier. secretsd's only prompt for it is a YubiKey blink that times out in about 15 seconds unless Sami is at the key, so nothing was requested. Agents get human-tier credentials from the Legion credential broker: Sami said so on 2026-10-25 (dispatch://INFRA-223/ask/d2bfc2df-9399-42a9-90b8-35b9f5a46d66) and again on 2026-11-01 (dispatch://INFRA-26/ask/1dc621e8-1e52-4b4c-ae1a-ac296d7f81f7), and 13 secretsd requests timed out on 2026-11-01.`,
 		brokerRoute(key, sessionID, registered),
 	].join("\n");
+}
+
+/// How long a retired session's key holders get to exit after SIGTERM, and
+/// then after SIGKILL. omp gives a session event handler 30 seconds.
+const HOLDER_TERM_GRACE_MS = 1_000;
+const HOLDER_KILL_GRACE_MS = 1_000;
+const HOLDER_POLL_MS = 20;
+/// How many `/proc/<pid>/environ` files a scan reads at once.
+const SCAN_BATCH = 64;
+
+/// One process as `/proc/<pid>/stat` describes it. `start` (clock ticks after
+/// boot) tells the scanned process from a later one that reuses its pid.
+type ProcessRow = { pid: number; pgid: number; start: string };
+
+/// A process whose initial environment names the retired token file, with the
+/// names of the variables in that environment.
+type Carrier = ProcessRow & { names: string[] };
+
+/// What one re-key stopped. `groups` are process group ids, `processes` single
+/// pids, `survivors` the scanned pids still alive after SIGKILL's grace.
+/// `unlisted` is why `secrets list` gave no human-tier names, when it gave
+/// none: then every process of the retired identity was stopped.
+export type HolderStop = { groups: number[]; processes: number[]; survivors: number[]; unlisted?: string };
+
+function readRow(pid: number): (ProcessRow & { gone: boolean }) | undefined {
+	try {
+		const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+		// The command name in parentheses may hold spaces and parentheses.
+		const fields = stat.slice(stat.lastIndexOf(") ") + 2).split(" ");
+		return { pid, pgid: Number(fields[2]), start: fields[19], gone: fields[0] === "Z" || fields[0] === "X" };
+	} catch {
+		return undefined;
+	}
+}
+
+/// The scanned process is still running: same pid, same start, not a zombie.
+function alive(row: ProcessRow): boolean {
+	const now = readRow(row.pid);
+	return now !== undefined && !now.gone && now.start === row.start;
+}
+
+/// Every process, under any parent, whose initial environment names exactly
+/// `tokenFile`. Only this anchor minted that path (`issueAnchorIdentity` adds
+/// a random suffix), so a match is a process started under the retired
+/// identity, however it was started and wherever it was reparented. A process
+/// of another user cannot be read, and cannot have been given this path.
+async function scanCarriers(tokenFile: string): Promise<Carrier[]> {
+	const marker = `SECRETSD_SESSION_TOKEN_FILE=${tokenFile}`;
+	const pids = (await readdir("/proc"))
+		.filter((entry) => /^\d+$/.test(entry))
+		.map(Number)
+		.filter((pid) => pid !== process.pid);
+	const carriers: Carrier[] = [];
+	for (let index = 0; index < pids.length; index += SCAN_BATCH) {
+		await Promise.all(
+			pids.slice(index, index + SCAN_BATCH).map(async (pid) => {
+				let environ: string;
+				try {
+					environ = await readFile(`/proc/${pid}/environ`, "utf8");
+				} catch {
+					return; // exited, or not this user's
+				}
+				const entries = environ.split("\0");
+				if (!entries.includes(marker)) return;
+				const row = readRow(pid);
+				if (!row || row.gone) return;
+				const names = entries.map((entry) => entry.slice(0, Math.max(entry.indexOf("="), 0))).filter(Boolean);
+				carriers.push({ pid, pgid: row.pgid, start: row.start, names });
+			}),
+		);
+	}
+	return carriers;
+}
+
+/// Stop every process that holds a human-tier key under the retired identity
+/// whose token file was `tokenFile`.
+///
+/// Unregistering a retired anchor revokes its grants, but a process that read
+/// a key under one of them keeps the value in memory: `secrets KEY -- cmd`
+/// execs `cmd` with the key in its environment, and an MCP server started that
+/// way answers the next session from it. On 2026-12-29 a test with synthetic
+/// keys measured exactly that: after /new, /resume and /fork the next session
+/// called the same three servers with the first session's keys and no grant of
+/// its own, also after `secrets lock`
+/// (dispatch://INFRA-9191/artifact/changea-mcp-credentials-evidence-md). Sami
+/// answered that the secrets plugin detects the session switch and revokes its
+/// grants, with no change to omp
+/// (dispatch://INFRA-9191/ask/411b032c-3c4f-4a8e-8cd2-a96206cf718e). A held
+/// value cannot be revoked, so the process holding it stops. omp starts again
+/// an MCP stdio server whose process exits, with this process's environment,
+/// which by then names the new token file, so its `secrets KEY -- server`
+/// needs the new session's own grant.
+///
+/// A holder is a process whose initial environment (`/proc/<pid>/environ`)
+/// names the retired token file and has a variable named after a human-tier
+/// key. An agent-tier key needs no grant, so a process holding only those
+/// keeps running: the next session would read them again with no approval. If
+/// `secrets list` cannot name the human-tier keys, every process of the
+/// retired identity stops, since none can be shown to hold no granted key: omp
+/// starts an MCP or LSP server it loses again when it is next needed.
+///
+/// A holder in a process group whose leader also names the retired token file
+/// (omp starts each MCP stdio server in a session of its own) stops with its
+/// whole group, so a child it started stops too. Any other holder stops alone;
+/// omp's own process group is never signalled. SIGTERM first, SIGKILL after
+/// `HOLDER_TERM_GRACE_MS`, as omp's own MCP transport closes a server.
+export async function stopRetiredHolders(tokenFile: string): Promise<HolderStop> {
+	const [carriers, listed] = await Promise.all([scanCarriers(tokenFile), humanTierGate.humanKeys()]);
+	const unlisted = "error" in listed ? listed.error : undefined;
+	const humanKeys = "error" in listed ? undefined : listed;
+	const holders = carriers.filter(
+		(carrier) => humanKeys === undefined || carrier.names.some((name) => humanKeys.has(name)),
+	);
+	const ownGroup = readRow(process.pid)?.pgid;
+	const leaders = new Set(carriers.map((carrier) => carrier.pid));
+	const groups = new Map<number, Carrier[]>();
+	const singles = new Map<number, Carrier>();
+	for (const holder of holders) {
+		if (holder.pgid !== ownGroup && leaders.has(holder.pgid)) {
+			groups.set(
+				holder.pgid,
+				carriers.filter((carrier) => carrier.pgid === holder.pgid),
+			);
+		} else {
+			singles.set(holder.pid, holder);
+		}
+	}
+	for (const pgid of groups.keys()) singles.delete(pgid);
+	const watched = [...[...groups.values()].flat(), ...singles.values()];
+
+	const signal = (name: NodeJS.Signals) => {
+		for (const [pgid, members] of groups) {
+			// While a scanned member runs, the group id cannot name another group.
+			if (!members.some(alive)) continue;
+			try {
+				process.kill(-pgid, name);
+			} catch {
+				// Gone between the check and the signal.
+			}
+		}
+		for (const [pid, row] of singles) {
+			if (!alive(row)) continue;
+			try {
+				process.kill(pid, name);
+			} catch {
+				// Gone between the check and the signal.
+			}
+		}
+	};
+	const settle = async (graceMs: number) => {
+		const deadline = Date.now() + graceMs;
+		while (watched.some(alive) && Date.now() < deadline) await Bun.sleep(HOLDER_POLL_MS);
+	};
+
+	if (watched.length > 0) {
+		signal("SIGTERM");
+		await settle(HOLDER_TERM_GRACE_MS);
+		// SIGTERM reached every member of each group, scanned or not. Once no
+		// scanned member runs, its group id may already name another group.
+		if (watched.some(alive)) {
+			signal("SIGKILL");
+			await settle(HOLDER_KILL_GRACE_MS);
+		}
+	}
+	return {
+		groups: [...groups.keys()],
+		processes: [...singles.keys()],
+		survivors: watched.filter(alive).map((row) => row.pid),
+		...(unlisted === undefined ? {} : { unlisted }),
+	};
 }
 
 export default function secretsdOmpExtension(pi: ExtensionAPI) {
@@ -468,11 +665,41 @@ export default function secretsdOmpExtension(pi: ExtensionAPI) {
 				// Best effort when the daemon is unreachable.
 			}
 		}
+		// Register `next` before any holder stops: omp starts a stopped MCP
+		// server again at once, and its `secrets` call presents `next`'s token.
 		try {
 			await ensureRegistered(next);
 		} catch {
 			// Broker down must not block the session switch; the next request
 			// (secrets_request or a bash spawn) reports why.
+		}
+		let stop: HolderStop;
+		try {
+			stop = await stopRetiredHolders(previous.state.tokenFile);
+		} catch (error) {
+			ctx.ui?.notify(
+				`secretsd: could not look for processes that still hold keys the previous session's grants released (${String(error)}); an MCP server that session started may still answer from them`,
+				"warning",
+			);
+			return;
+		}
+		const stopped = [...stop.groups.map((pgid) => `group ${pgid}`), ...stop.processes.map((pid) => `pid ${pid}`)];
+		if (stop.unlisted !== undefined) {
+			ctx.ui?.notify(
+				`secretsd: \`secrets list\` named no human-tier keys (${stop.unlisted}), so every process started under the previous session's identity was stopped: ${stopped.join(", ") || "none"}`,
+				"warning",
+			);
+		} else if (stopped.length > 0) {
+			ctx.ui?.notify(
+				`secretsd: stopped ${stopped.join(", ")}, which held human-tier keys the previous session's grants released. omp starts its MCP servers again under this session, which needs its own grant for each such key.`,
+				"info",
+			);
+		}
+		if (stop.survivors.length > 0) {
+			ctx.ui?.notify(
+				`secretsd: pid ${stop.survivors.join(", ")} still ran after SIGKILL and may still hold the previous session's keys`,
+				"warning",
+			);
 		}
 	};
 

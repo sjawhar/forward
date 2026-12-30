@@ -27,6 +27,9 @@ const roots: string[] = [];
 // listening unix socket into the next test.
 const brokers: Array<{ stop: () => void }> = [];
 const ownerProcesses: Bun.Subprocess<"pipe", "pipe", "inherit">[] = [];
+// Processes that stand in for MCP servers a session started; `afterEach`
+// kills whatever a test left running, group and all.
+const fixtureProcesses: Array<{ proc: Bun.Subprocess; detached: boolean }> = [];
 let originalRuntimeDir: string | undefined;
 let originalSocket: string | undefined;
 let envOverridden = false;
@@ -57,12 +60,24 @@ function setup(): { runtimeDir: string; socketPath: string } {
 beforeEach(() => {
 	humanTierGate.status = async () => ({ tier: "agent" });
 	humanTierGate.brokerIdentity = async () => true;
+	// No human-tier names: a re-key stops no process unless a test says which
+	// names a grant releases.
+	humanTierGate.humanKeys = async () => new Set<string>();
 });
 
 afterEach(async () => {
 	for (const owner of ownerProcesses.splice(0)) {
 		if (owner.exitCode === null && !owner.signalCode) owner.kill("SIGKILL");
 		await owner.exited;
+	}
+	for (const { proc, detached } of fixtureProcesses.splice(0)) {
+		try {
+			if (detached) process.kill(-proc.pid, "SIGKILL");
+			else proc.kill("SIGKILL");
+		} catch {
+			// Already gone.
+		}
+		await proc.exited;
 	}
 	for (const broker of brokers.splice(0)) {
 		broker.stop();
@@ -696,6 +711,183 @@ test("omp's own re-key event re-keys too, though the pinned types never declare 
 	expect(getAnchor()?.state.token).toBe(anchor.state.token);
 });
 
+/// Start `sh -c script` as a stand-in for a server a session started: in a
+/// session of its own like an omp MCP stdio server (`detached`), or in this
+/// test runner's process group, which stands in for omp's own.
+function spawnFixture(
+	env: Record<string, string>,
+	{ detached = true, script = "sleep 300 & wait" }: { detached?: boolean; script?: string } = {},
+): Bun.Subprocess {
+	const proc = Bun.spawn(["sh", "-c", script], {
+		env: { PATH: process.env.PATH ?? "/usr/bin:/bin", ...env },
+		stdin: "ignore",
+		stdout: "ignore",
+		stderr: "ignore",
+		detached,
+	});
+	fixtureProcesses.push({ proc, detached });
+	return proc;
+}
+
+/// The pid of `parent`'s first child, once it has one.
+async function childOf(parent: number): Promise<number> {
+	const deadline = Date.now() + 5_000;
+	while (Date.now() < deadline) {
+		try {
+			const [child] = readFileSync(`/proc/${parent}/task/${parent}/children`, "utf8").trim().split(/\s+/).filter(Boolean);
+			if (child) return Number(child);
+		} catch {
+			// Not readable yet.
+		}
+		await Bun.sleep(10);
+	}
+	throw new Error(`process ${parent} started no child`);
+}
+
+/// Whether `pid` runs: it exists and is not a zombie.
+function running(pid: number): boolean {
+	try {
+		const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+		return !["Z", "X"].includes(stat.slice(stat.lastIndexOf(") ") + 2)[0]);
+	} catch {
+		return false;
+	}
+}
+
+/// Whether `proc` has ended, waiting up to two seconds for its exit to land.
+async function ended(proc: Bun.Subprocess): Promise<boolean> {
+	const deadline = Date.now() + 2_000;
+	while (proc.exitCode === null && !proc.signalCode && Date.now() < deadline) await Bun.sleep(10);
+	return proc.exitCode !== null || proc.signalCode !== null;
+}
+
+/// Drive the owner's re-key as omp does for /new, /resume and /fork: one
+/// `session_switch` with the new id, and a `ui` that keeps what it is told.
+async function switchWithNotes(
+	handlers: Record<string, FakeHandler>,
+	reason: "new" | "resume" | "fork",
+	sessionID: string,
+): Promise<string[]> {
+	const notes: string[] = [];
+	await handlers.session_switch(
+		{ type: "session_switch", reason, previousSessionFile: undefined },
+		{ sessionManager: { getSessionId: () => sessionID }, ui: { notify: (message: string) => notes.push(message) } },
+	);
+	return notes;
+}
+
+test("a re-key stops each process holding a human-tier key under the retired identity, with its group, and nothing else", async () => {
+	setup();
+	fakeBroker(process.env.SECRETSD_SOCK as string);
+	humanTierGate.humanKeys = async () => new Set(["HUMAN_FIXTURE_KEY"]);
+	const owner = await mountSession("root-session");
+	const retired = currentAnchor().state.tokenFile;
+
+	// As `secrets HUMAN_FIXTURE_KEY -- server` leaves an MCP server: the key and
+	// the token file in its environment, in a session of its own, with a child.
+	const server = spawnFixture({ SECRETSD_SESSION_TOKEN_FILE: retired, HUMAN_FIXTURE_KEY: "synthetic" });
+	const serverChild = await childOf(server.pid);
+	// The same in omp's own process group, which must never be signalled.
+	const inOwnGroup = spawnFixture(
+		{ SECRETSD_SESSION_TOKEN_FILE: retired, HUMAN_FIXTURE_KEY: "synthetic" },
+		{ detached: false },
+	);
+	const agentTierOnly = spawnFixture({ SECRETSD_SESSION_TOKEN_FILE: retired, AGENT_FIXTURE_KEY: "synthetic" });
+	const keyless = spawnFixture({ SECRETSD_SESSION_TOKEN_FILE: retired });
+	const otherIdentity = spawnFixture({ SECRETSD_SESSION_TOKEN_FILE: `${retired}.other`, HUMAN_FIXTURE_KEY: "synthetic" });
+
+	const notes = await switchWithNotes(owner.handlers, "new", "root-session-2");
+
+	expect(await ended(server)).toBe(true);
+	expect(running(serverChild)).toBe(false);
+	expect(await ended(inOwnGroup)).toBe(true);
+	for (const kept of [agentTierOnly, keyless, otherIdentity]) expect(running(kept.pid)).toBe(true);
+	expect(notes).toHaveLength(1);
+	expect(notes[0]).toContain(`group ${server.pid}`);
+	expect(notes[0]).toContain(`pid ${inOwnGroup.pid}`);
+	const anchor = currentAnchor();
+	expect(anchor.registered).toBe(true);
+	expect(anchor.state.tokenFile).not.toBe(retired);
+});
+
+const SWITCHES: Array<["new" | "resume" | "fork", string, string]> = [
+	["new", "session-a", "session-b"],
+	["resume", "session-b", "session-a"],
+	["fork", "session-a", "session-a-fork"],
+];
+test.each(SWITCHES)("/%s stops the outgoing session's key holders", async (reason, from, to) => {
+	setup();
+	fakeBroker(process.env.SECRETSD_SOCK as string);
+	humanTierGate.humanKeys = async () => new Set(["HUMAN_FIXTURE_KEY"]);
+	// /resume returns to a session that ran earlier in this process: reach
+	// `from` by a switch first, as omp does.
+	const owner = await mountSession(reason === "resume" ? to : from);
+	if (reason === "resume") await switchWithNotes(owner.handlers, "new", from);
+	const outgoing = currentAnchor().state.tokenFile;
+	const server = spawnFixture({ SECRETSD_SESSION_TOKEN_FILE: outgoing, HUMAN_FIXTURE_KEY: "synthetic" });
+
+	await switchWithNotes(owner.handlers, reason, to);
+
+	expect(await ended(server)).toBe(true);
+	const anchor = currentAnchor();
+	expect(anchor.ownerSessionId).toBe(to);
+	expect(anchor.state.tokenFile).not.toBe(outgoing);
+	expect(process.env.SECRETSD_SESSION_TOKEN_FILE).toBe(anchor.state.tokenFile);
+});
+
+test("a holder that ignores SIGTERM is killed", async () => {
+	setup();
+	fakeBroker(process.env.SECRETSD_SOCK as string);
+	humanTierGate.humanKeys = async () => new Set(["HUMAN_FIXTURE_KEY"]);
+	const owner = await mountSession("root-session");
+	const server = spawnFixture(
+		{ SECRETSD_SESSION_TOKEN_FILE: currentAnchor().state.tokenFile, HUMAN_FIXTURE_KEY: "synthetic" },
+		{ script: "trap '' TERM; sleep 300 & wait" },
+	);
+	const serverChild = await childOf(server.pid);
+
+	await switchWithNotes(owner.handlers, "new", "root-session-2");
+
+	expect(await ended(server)).toBe(true);
+	expect(server.signalCode).toBe("SIGKILL");
+	expect(running(serverChild)).toBe(false);
+});
+
+test("when `secrets list` names no human-tier keys, every process of the retired identity stops", async () => {
+	setup();
+	fakeBroker(process.env.SECRETSD_SOCK as string);
+	humanTierGate.humanKeys = async () => ({ error: "sops: cannot decrypt secrets.env" });
+	const owner = await mountSession("root-session");
+	const retired = currentAnchor().state.tokenFile;
+	const keyless = spawnFixture({ SECRETSD_SESSION_TOKEN_FILE: retired });
+	const otherIdentity = spawnFixture({ SECRETSD_SESSION_TOKEN_FILE: `${retired}.other`, HUMAN_FIXTURE_KEY: "synthetic" });
+
+	const notes = await switchWithNotes(owner.handlers, "new", "root-session-2");
+
+	expect(await ended(keyless)).toBe(true);
+	expect(running(otherIdentity.pid)).toBe(true);
+	expect(notes).toHaveLength(1);
+	expect(notes[0]).toContain("sops: cannot decrypt secrets.env");
+	expect(notes[0]).toContain(`group ${keyless.pid}`);
+});
+
+test("a subagent's session change stops nothing", async () => {
+	setup();
+	fakeBroker(process.env.SECRETSD_SOCK as string);
+	humanTierGate.humanKeys = async () => new Set(["HUMAN_FIXTURE_KEY"]);
+	const owner = await mountSession("root-session");
+	const subagent = await mountSession("subagent-session");
+	const server = spawnFixture({ SECRETSD_SESSION_TOKEN_FILE: currentAnchor().state.tokenFile, HUMAN_FIXTURE_KEY: "synthetic" });
+
+	await switchWithNotes(subagent.handlers, "new", "subagent-session-2");
+	expect(running(server.pid)).toBe(true);
+	expect(getAnchor()?.ownerSessionId).toBe("root-session");
+
+	// The same fixture is a holder: the owner's re-key ends it.
+	await switchWithNotes(owner.handlers, "new", "root-session-2");
+	expect(await ended(server)).toBe(true);
+});
+
 test("a restarted daemon re-registers the same token on the next request", async () => {
 	setup();
 	// A mutable instance id in the handshake response stands in for a daemon
@@ -962,7 +1154,7 @@ test("a key whose tier cannot be read is not requested, and the answer still nam
 	expect(text(result)).toContain('agent-secrets NOPE --reason "<what for>" -- <command>');
 });
 
-test("the default gate reads `secrets get --no-request` and `agent-secrets identity --source` from PATH", async () => {
+test("the default gate reads `secrets get --no-request`, `secrets list` and `agent-secrets identity --source` from PATH", async () => {
 	const bin = root();
 	const write = (name: string, body: string) => {
 		const path = join(bin, name);
@@ -972,6 +1164,13 @@ test("the default gate reads `secrets get --no-request` and `agent-secrets ident
 	write(
 		"secrets",
 		[
+			'if [ "$#" = 1 ] && [ "$1" = list ]; then',
+			"  [ -z \"$LIST_EXIT\" ] || { echo 'secrets: sops could not decrypt secrets.env' >&2; exit \"$LIST_EXIT\"; }",
+			"  echo 'AGENT_KEY  (agent tier: dotfiles)'",
+			"  echo 'HUMAN_KEY  (human tier: dotfiles)'",
+			"  echo 'BOTH_KEY  (human tier: dotfiles; ALSO agent tier -- ambiguous, reads refuse)'",
+			"  exit 0",
+			"fi",
 			'[ "$1 $2" = "get --no-request" ] || exit 9',
 			'case "$3" in',
 			'  HUMAN_KEY) echo \'{"key":"HUMAN_KEY","tier":"human","grant":false,"ttl":null}\' ;;',
@@ -989,14 +1188,19 @@ test("the default gate reads `secrets get --no-request` and `agent-secrets ident
 		expect(await defaultHumanTierGate.status("GRANTED_KEY")).toEqual({ tier: "human" });
 		expect(await defaultHumanTierGate.status("AGENT_KEY")).toEqual({ tier: "agent" });
 		expect(await defaultHumanTierGate.status("MISSING")).toEqual({ error: "secrets: secret 'MISSING' not found" });
+		expect(await defaultHumanTierGate.humanKeys()).toEqual(new Set(["HUMAN_KEY", "BOTH_KEY"]));
+		process.env.LIST_EXIT = "3";
+		expect(await defaultHumanTierGate.humanKeys()).toEqual({ error: "secrets: sops could not decrypt secrets.env" });
 		expect(await defaultHumanTierGate.brokerIdentity()).toBe(true);
 		process.env.IDENTITY_EXIT = "1";
 		expect(await defaultHumanTierGate.brokerIdentity()).toBe(false);
 		process.env.PATH = "/nonexistent";
 		expect(await defaultHumanTierGate.brokerIdentity()).toBe(false);
 		expect("error" in (await defaultHumanTierGate.status("HUMAN_KEY"))).toBe(true);
+		expect("error" in (await defaultHumanTierGate.humanKeys())).toBe(true);
 	} finally {
 		process.env.PATH = originalPath;
 		delete process.env.IDENTITY_EXIT;
+		delete process.env.LIST_EXIT;
 	}
 });
