@@ -130,7 +130,7 @@ impl GrantTable {
     pub fn revoke_vanished_scopes(&mut self) {
         self.grants.retain(|grant| match &grant.scope {
             Scope::Session(_) => true,
-            Scope::Tty { tty, .. } => std::path::Path::new(tty).exists(),
+            Scope::Tty { instance, .. } => instance.is_live(),
             Scope::Omp { pid, start } => OmpProcess::new(*pid, *start).is_running(),
         });
     }

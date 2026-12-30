@@ -30,17 +30,12 @@ fn grants_are_isolated_between_sessions() {
 }
 
 #[test]
-fn tty_grants_are_not_shared_across_boot_ids() {
+#[cfg_attr(miri, ignore)]
+fn tty_grants_are_not_shared_between_terminal_instances_at_one_path() {
     let mut table = GrantTable::default();
     let now = Instant::now();
-    let first = Scope::Tty {
-        tty: "/dev/pts/3".to_owned(),
-        boot_id: "first-boot".to_owned(),
-    };
-    let second = Scope::Tty {
-        tty: "/dev/pts/3".to_owned(),
-        boot_id: "second-boot".to_owned(),
-    };
+    let (first, _first_pty) = crate::grants::test_scope("/dev/pts/3");
+    let (second, _second_pty) = crate::grants::test_scope("/dev/pts/3");
     table.insert(
         first.clone(),
         name("K"),
@@ -52,6 +47,34 @@ fn tty_grants_are_not_shared_across_boot_ids() {
 
     assert_ne!(first, second);
     assert!(table.lookup(&second, &name("K"), now).is_none());
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn the_sweep_drops_a_closed_terminals_grant_while_a_new_terminal_holds_its_path() {
+    let (mut table, now) = (GrantTable::default(), Instant::now());
+    // A symlink the test owns stands for the reused `/dev/pts/N`.
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("tty");
+    let (scope, a) = crate::grants::test_scope(path.to_str().unwrap());
+    table.insert(
+        scope,
+        name("K"),
+        secret("v"),
+        now,
+        origin("test"),
+        Duration::from_hours(12),
+    );
+    table.revoke_vanished_scopes();
+    assert!(!table.is_empty(), "an open terminal lost its grant");
+
+    let b = nix::pty::openpty(None, None).unwrap();
+    std::os::unix::fs::symlink(nix::unistd::ttyname(&b.slave).unwrap(), &path).unwrap();
+    drop(a);
+    table.revoke_vanished_scopes();
+
+    assert!(path.exists(), "the path must name a live terminal");
+    assert!(table.is_empty());
 }
 
 #[test]

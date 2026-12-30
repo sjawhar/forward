@@ -1,4 +1,3 @@
-use std::path::Path;
 use std::time::Instant;
 
 use containment::omp::OmpProcess;
@@ -60,7 +59,7 @@ fn scope_is_active(state: &State, scope: &Scope) -> bool {
             // so the approval is dropped rather than waiting for the backstop
             // to expire it.
             .is_some_and(|registration| registration.root.is_alive()),
-        Scope::Tty { tty, .. } => Path::new(tty).exists(),
+        Scope::Tty { instance, .. } => instance.is_live(),
         Scope::Omp { pid, start } => OmpProcess::new(*pid, *start).is_running(),
     }
 }

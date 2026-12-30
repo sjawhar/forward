@@ -9,12 +9,16 @@ mod refusal;
 mod registry;
 mod scope;
 mod table;
+mod terminal;
 mod token;
 
 pub use refusal::Refusal;
 pub use registry::{Registration, Registry, ScopeUse};
 pub use scope::{Scope, ScopeKind};
 pub use table::GrantTable;
+pub use terminal::Terminal;
+#[cfg(test)]
+pub(crate) use terminal::test_scope;
 pub use token::SessionToken;
 
 #[derive(Debug)]
