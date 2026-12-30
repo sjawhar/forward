@@ -1,4 +1,4 @@
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -6,13 +6,14 @@ use std::time::Duration;
 
 use crate::config::Config;
 
+mod bind;
 mod lease;
 mod listener;
 mod relay;
 
 pub use lease::Leases;
 use lease::Refresh;
-use listener::{bind_polling, spawn_accept_loop};
+use listener::spawn_accept_loop;
 
 const REAPER_INTERVAL: Duration = Duration::from_millis(100);
 /// Generous liveness bound for idle reads and blocked writes during a callback.
@@ -117,30 +118,8 @@ pub fn serve_on(
             Refresh::Absent => {}
         }
     }
-    let listener = bind_polling(Ipv4Addr::LOCALHOST.into(), port)
-        .map_err(|source| ServeError::Bind { port, source })?;
-    let bound = listener
-        .local_addr()
-        .map_err(|source| ServeError::Unnamed { source })?
-        .port();
+    let (listener, bound, ipv6_listener) = bind::loopback(port)?;
     let stop = Arc::new(AtomicBool::new(false));
-    // Tolerated when IPv6 is unavailable: a host with IPv6 disabled must still
-    // get callbacks, which is all `ssh -L 127.0.0.1:N` ever delivered. Not when
-    // another process owns `[::1]:N`: a browser resolving `localhost` to IPv6
-    // would reach that process, not the devbox.
-    let ipv6_listener = match bind_polling(Ipv6Addr::LOCALHOST.into(), bound) {
-        Ok(listener) => Some(listener),
-        Err(source) if source.kind() == std::io::ErrorKind::AddrInUse => {
-            return Err(ServeError::Bind {
-                port: bound,
-                source,
-            });
-        }
-        Err(error) => {
-            eprintln!("forward: callback port {bound} has no [::1] listener: {error}");
-            None
-        }
-    };
     leases.insert(
         bound,
         bridge,

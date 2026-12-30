@@ -5,13 +5,11 @@
 //! belongs to that session: any process sharing the uid can read it. Pairing the
 //! token with the caller's position in the process tree closes that gap.
 //!
-//! Ancestry is only trustworthy if the pid it starts from cannot be recycled
-//! between the moment the kernel reports it and the moment `/proc` is walked.
-//! `SO_PEERPIDFD` returns a descriptor pinned to the peer process, which makes
-//! that pid stable for as long as the descriptor is held, so this resolver uses
-//! it rather than the pid from `SO_PEERCRED`.
+//! `SO_PEERPIDFD` pins the peer process independently of its numeric PID. The
+//! ancestry walk uses the reported numbers and checks the pinned endpoints
+//! again before it accepts the result.
 
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 
@@ -63,7 +61,7 @@ pub enum Liveness {
 /// A pidfd pinned to the process on the other end of a connection.
 ///
 /// Cloning shares the descriptor: every clone observes the same process, and
-/// the pid stays reserved until the last clone is dropped.
+/// a recycled numeric pid never changes what the descriptor identifies.
 #[derive(Debug, Clone)]
 pub struct PinnedPeer {
     pidfd: Arc<OwnedFd>,
@@ -98,8 +96,8 @@ impl PinnedPeer {
         match status_field(&info, "Pid:") {
             Some(pid) if pid > 0 => Liveness::Running(pid),
             Some(0) => Liveness::Unnumbered,
-            Some(_) => Liveness::Exited,
-            None => Liveness::Unknown,
+            Some(-1) => Liveness::Exited,
+            _ => Liveness::Unknown,
         }
     }
 
@@ -117,15 +115,26 @@ impl PinnedPeer {
         }
     }
 
-    /// Whether the pinned process is running and numbered in this namespace.
+    /// Whether fdinfo reports a positive PID for the pinned process here.
     ///
-    /// For culling work whose process is no longer there — a subscriber, an
-    /// approval whose session ended. Never for deciding that an authority
-    /// may be taken away from that process: `false` here also means "could
-    /// not tell", and [`Liveness::Exited`] is the only answer that says gone.
+    /// An exited, unreaped process can still have a number. A false result
+    /// also covers an unreadable descriptor or a process in another namespace.
+    /// Use [`Liveness::Exited`] as affirmative evidence of reap.
     #[must_use]
     pub fn is_alive(&self) -> bool {
         matches!(self.liveness(), Liveness::Running(_))
+    }
+
+    /// Whether the pinned process can still originate or receive authority.
+    ///
+    /// A pidfd becomes readable at exit, before reap. Poll failure also
+    /// denies use. Releasing a name based on holder liveness requires
+    /// affirmative reap.
+    #[must_use]
+    pub fn is_running(&self) -> bool {
+        use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+        let mut fds = [PollFd::new(self.pidfd.as_fd(), PollFlags::POLLIN)];
+        matches!(poll(&mut fds, PollTimeout::ZERO), Ok(0))
     }
 
     /// The nearest process named `omp` above this running pinned peer.
@@ -144,7 +153,13 @@ impl PinnedPeer {
     #[must_use]
     pub fn descends_from(&self, root: &Self) -> bool {
         match (self.pid(), root.pid()) {
-            (Some(caller), Some(ancestor)) => descends_from_pid(caller, ancestor),
+            (Some(caller), Some(ancestor)) => {
+                descends_from_pid(caller, ancestor)
+                    && self.pid() == Some(caller)
+                    && root.pid() == Some(ancestor)
+                    && self.is_running()
+                    && root.is_running()
+            }
             _ => false,
         }
     }

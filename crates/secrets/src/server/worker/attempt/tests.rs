@@ -54,6 +54,7 @@ fn request_from_a_replaced_terminal(
         .enqueue(scope.clone(), key(), now, None)
         .unwrap();
     let generation = state.queue.mark_decrypting(id, now).unwrap();
+    assert!(state.queue.release_hardware(id, generation, Some(now)));
     let job = job(&state, id, generation, 1, &scope);
     let staged = directory.join("staged");
     std::os::unix::fs::symlink(ttyname(&b.slave).unwrap(), &staged).unwrap();
@@ -70,6 +71,7 @@ fn job(state: &State, id: RequestId, generation: u64, attempt: u32, scope: &Scop
         generation,
         attempt,
         lock_epoch: state.lock_epoch,
+        deadline: state.queue.deadline_for(id).unwrap(),
         store: state.store.clone(),
         decryptor: state.decryptor.clone(),
         requested_ttl: None,
@@ -94,6 +96,7 @@ fn retry_a_killed_attempt_keeps_the_last_real_failure() {
         )
         .unwrap();
     let first = state.queue.mark_decrypting(id, start).unwrap();
+    assert!(state.queue.release_hardware(id, first, Some(start)));
     let first_job = job(&state, id, first, 1, &scope);
     let real_failure = AttemptError::unreachable_probe();
     assert_ne!(
@@ -101,9 +104,10 @@ fn retry_a_killed_attempt_keeps_the_last_real_failure() {
         ErrCode::Internal,
         "the kill must be distinguishable"
     );
-    finish_attempt(&mut state, first_job, Err(real_failure));
+    finish_attempt(&mut state, first_job, Err(real_failure), start, true);
     assert_eq!(state.queue.state_of(id), Some(RequestState::Pending));
-    assert_eq!(state.failures, vec![(id, real_failure.code)]);
+    let completion = state.queue.completion(id).unwrap();
+    assert!(completion.lock().unwrap().is_none());
 
     // When a waiter's deadline ends the second attempt and its killed sops fails.
     // The first failure began the MIN_RETRY_DELAY wait, so `later` is past it.
@@ -111,15 +115,21 @@ fn retry_a_killed_attempt_keeps_the_last_real_failure() {
     let second = state.queue.mark_decrypting(id, later).unwrap();
     assert!(state.queue.timeout(id, later));
     let second_job = job(&state, id, second, 2, &scope);
+    assert!(state.queue.release_hardware(id, second, Some(later)));
     finish_attempt(
         &mut state,
         second_job,
         Err(AttemptError::from(ErrCode::Internal)),
+        later,
+        true,
     );
 
     // Then a coalesced waiter still reads the unreachable key, not the kill.
     assert_eq!(state.queue.state_of(id), Some(RequestState::TimedOut));
-    assert_eq!(state.failures, vec![(id, real_failure.code)]);
+    assert!(matches!(
+        *completion.lock().unwrap(),
+        Some(Err(ErrCode::YubikeyUnreachable))
+    ));
 }
 
 #[test]
@@ -133,7 +143,9 @@ fn a_decrypt_for_a_closed_terminal_installs_no_grant_when_a_new_terminal_holds_i
         value: SecretBytes::from_vec(b"value".to_vec()),
     };
 
-    finish_attempt(&mut state, job, Ok(decrypted));
+    // The completion validator's off-lock sample of the request's terminal.
+    let alive = job.scope.tokenless_active();
+    finish_attempt(&mut state, job, Ok(decrypted), Instant::now(), alive);
 
     assert_eq!(state.queue.state_of(id), Some(RequestState::Denied));
     assert!(state.grants.is_empty());
@@ -145,7 +157,44 @@ fn a_retryable_failure_for_a_closed_terminal_denies_when_a_new_terminal_holds_it
     let directory = tempfile::tempdir().unwrap();
     let (mut state, id, job, _b) = request_from_a_replaced_terminal(directory.path());
 
-    finish_attempt(&mut state, job, Err(AttemptError::unreachable_probe()));
+    // The retry validator's off-lock sample of the request's terminal.
+    let alive = job.scope.tokenless_active();
+    let failure = Err(AttemptError::unreachable_probe());
+    finish_attempt(&mut state, job, failure, Instant::now(), alive);
 
+    assert_eq!(state.queue.state_of(id), Some(RequestState::Denied));
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn deferred_result_requires_the_same_attempt_and_lock_epoch() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut state = state(directory.path());
+    let (scope, _terminal) = test_scope("/dev/pts/1");
+    let when = Instant::now();
+    let key = SecretName::parse("KEY").unwrap();
+    let id = state.queue.enqueue(scope.clone(), key, when, None).unwrap();
+    let generation = state.queue.mark_decrypting(id, when).unwrap();
+    assert!(state.queue.release_hardware(id, generation, Some(when)));
+
+    let stale_attempt = job(&state, id, 0, 1, &scope);
+    finish_attempt(
+        &mut state,
+        stale_attempt,
+        Err(AttemptError::unreachable_probe()),
+        when,
+        true,
+    );
+    assert!(state.queue.is_decrypting(id, generation));
+
+    let stale_epoch = job(&state, id, generation, 1, &scope);
+    state.lock_epoch = 1;
+    finish_attempt(
+        &mut state,
+        stale_epoch,
+        Err(AttemptError::unreachable_probe()),
+        when,
+        true,
+    );
     assert_eq!(state.queue.state_of(id), Some(RequestState::Denied));
 }

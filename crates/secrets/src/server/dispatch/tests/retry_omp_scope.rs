@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use super::super::Outcome;
 use super::super::capability::authorize;
-use crate::grants::Registry;
+use crate::grants::{RegistrationId, Registry};
 use crate::proto::ErrCode;
 use crate::store::HumanSource;
 
@@ -45,16 +45,22 @@ fn retry_omp_scope_wrong_start_denies_before_a_second_decrypt() {
         Registry::new_with_omp_locator("test-boot".to_owned(), super::omp_with_wrong_start);
     let shared = Arc::new((Mutex::new(state), Condvar::new()));
     let caller = crate::peer::ChildPeer::spawn();
-    let worker_shared = Arc::clone(&shared);
-    let _worker = std::thread::spawn(move || crate::server::worker(&worker_shared));
+    crate::server::worker::start(&shared);
 
-    let decision = authorize(&shared, "browser", None, None, caller.identity());
+    let decision = authorize(
+        &shared,
+        "browser",
+        None,
+        None,
+        caller.identity(),
+        RegistrationId::default(),
+    );
 
     assert!(matches!(
         &decision.outcome,
         Outcome::Failed(ErrCode::Denied, _)
     ));
-    assert!(!matches!(&decision.outcome, Outcome::Receipt(_)));
+    assert!(!matches!(&decision.outcome, Outcome::Mint(_)));
     assert_eq!(
         std::fs::read_to_string(format!("{}.calls", sops.display()))
             .unwrap_or_default()

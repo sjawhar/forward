@@ -6,15 +6,26 @@
 use crate::store::FileIdentity;
 
 mod refusal;
+#[allow(
+    clippy::redundant_pub_crate,
+    reason = "the types in this module cross crate-internal boundaries"
+)]
 mod registry;
 mod scope;
+#[allow(
+    clippy::redundant_pub_crate,
+    reason = "the types in this module cross crate-internal boundaries"
+)]
 mod table;
 mod terminal;
 mod token;
 
 pub use refusal::Refusal;
-pub use registry::{Registration, Registry, ScopeUse};
+#[cfg(test)]
+pub(crate) use registry::on_checked;
+pub use registry::{Registration, RegistrationId, Registry, ScopeUse};
 pub use scope::{Scope, ScopeKind};
+pub(crate) use table::GrantId;
 pub use table::GrantTable;
 pub use terminal::Terminal;
 #[cfg(test)]

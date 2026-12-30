@@ -3,26 +3,23 @@ use std::time::Instant;
 use super::queue::PendingRequest;
 use super::{Queue, RequestId, RequestState};
 use crate::grants::Scope;
+use crate::proto::ErrCode;
 use crate::secret::SecretName;
 
 impl Queue {
-    /// Expire a request and invalidate any decrypt that already started.
-    pub fn timeout(&mut self, id: RequestId, now: Instant) -> bool {
+    /// Expire a request without releasing any reserved hardware.
+    pub fn timeout(&mut self, id: RequestId, _now: Instant) -> bool {
         let Some(request) = self.requests.iter_mut().find(|request| request.id == id) else {
             return false;
         };
-        match request.state {
-            RequestState::Pending | RequestState::Decrypting => {
-                request.state = RequestState::TimedOut;
-                request.generation = request.generation.saturating_add(1);
-                self.finish(id, now);
-                true
-            }
-            RequestState::Granted
-            | RequestState::Denied
-            | RequestState::TimedOut
-            | RequestState::Failed => false,
+        if !request.is_pending() {
+            return false;
         }
+        request.complete(
+            RequestState::TimedOut,
+            Err(request.last_failure.unwrap_or(ErrCode::Timeout)),
+        );
+        true
     }
 
     /// Reject a pending request.
@@ -30,37 +27,21 @@ impl Queue {
         let Some(request) = self.requests.iter_mut().find(|request| request.id == id) else {
             return false;
         };
-        match request.state {
-            RequestState::Pending | RequestState::Decrypting => {
-                request.state = RequestState::Denied;
-                request.generation = request.generation.saturating_add(1);
-                self.finish(id, Instant::now());
-                true
-            }
-            RequestState::Granted
-            | RequestState::Denied
-            | RequestState::TimedOut
-            | RequestState::Failed => false,
+        if !request.is_pending() {
+            return false;
         }
+        request.complete(RequestState::Denied, Err(ErrCode::Denied));
+        true
     }
 
     /// Reject requests that have begun an attempt while preserving untouched work.
     pub fn deny_attempted(&mut self) {
-        let now = Instant::now();
-        let mut inflight = None;
         for request in &mut self.requests {
-            let decrypting = request.state == RequestState::Decrypting;
-            let waiting_to_retry = request.state == RequestState::Pending && request.attempts >= 1;
-            if decrypting || waiting_to_retry {
-                request.state = RequestState::Denied;
-                request.generation = request.generation.saturating_add(1);
-                if decrypting {
-                    inflight = Some(request.id);
-                }
+            if request.state == RequestState::Decrypting
+                || (request.state == RequestState::Pending && request.attempts >= 1)
+            {
+                request.complete(RequestState::Denied, Err(ErrCode::Denied));
             }
-        }
-        if let Some(id) = inflight {
-            self.finish(id, now);
         }
     }
 
@@ -107,6 +88,13 @@ impl Queue {
         live
     }
 
+    pub(crate) fn deadline_for(&self, id: RequestId) -> Option<Instant> {
+        self.requests
+            .iter()
+            .find(|request| request.id == id)
+            .and_then(|request| self.deadline(request))
+    }
+
     /// The instant after which a request has passed its queue deadline.
     fn deadline(&self, request: &PendingRequest) -> Option<Instant> {
         request.created.checked_add(self.limits.ttl)
@@ -122,15 +110,14 @@ impl Queue {
                 RequestState::Pending | RequestState::Decrypting
             ) && now
                 .checked_duration_since(request.created)
-                .is_some_and(|elapsed| elapsed > ttl)
+                .is_some_and(|elapsed| elapsed >= ttl)
             {
-                request.state = RequestState::TimedOut;
-                request.generation = request.generation.saturating_add(1);
+                request.complete(
+                    RequestState::TimedOut,
+                    Err(request.last_failure.unwrap_or(ErrCode::Timeout)),
+                );
                 expired.push(request.id);
             }
-        }
-        for id in &expired {
-            self.finish(*id, now);
         }
         expired
     }
@@ -159,12 +146,13 @@ impl Queue {
 
     /// Whether nothing is pending or in flight.
     pub fn is_idle(&self) -> bool {
-        !self.requests.iter().any(|request| {
-            matches!(
-                request.state,
-                RequestState::Pending | RequestState::Decrypting
-            )
-        })
+        self.hardware_idle()
+            && !self.requests.iter().any(|request| {
+                matches!(
+                    request.state,
+                    RequestState::Pending | RequestState::Decrypting
+                )
+            })
     }
 
     /// Drop terminal requests older than twice the TTL, bounding memory.

@@ -1,37 +1,38 @@
 use std::sync::{Mutex, mpsc};
 use std::time::Instant;
 
+use zeroize::Zeroizing;
+
 use super::*;
 use crate::server::approval::Access;
+use crate::server::reply::{self, MintReply, mint_failure};
 
 #[test]
 fn receipt_capacity_is_not_reported_as_an_entropy_failure() {
     let error = std::io::Error::from(std::io::ErrorKind::WouldBlock);
 
-    assert!(matches!(
-        receipt_mint_failure(&error),
-        Outcome::Failed(ErrCode::TooManyPending, _)
-    ));
+    assert!(matches!(mint_failure(&error), (ErrCode::TooManyPending, _)));
 }
 
 #[test]
 fn receipt_entropy_failure_is_internal() {
     let error = std::io::Error::from(std::io::ErrorKind::NotFound);
 
-    assert!(matches!(
-        receipt_mint_failure(&error),
-        Outcome::Failed(ErrCode::Internal, _)
-    ));
+    assert!(matches!(mint_failure(&error), (ErrCode::Internal, _)));
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn receipt_outcome_debug_is_redacted() {
-    let receipt = Zeroizing::new("a".repeat(crate::receipts::RECEIPT_LEN * 2));
-
-    assert_eq!(
-        format!("{:?}", Outcome::Receipt(receipt)),
-        "Receipt(<redacted>)"
-    );
+    let (candidate, wire) = crate::receipts::ReceiptCandidate::generate().unwrap();
+    let receipt = Outcome::Mint(MintReply {
+        candidate,
+        wire,
+        cap: crate::capability::Capability::parse("browser").unwrap(),
+        origin: None,
+        lock_epoch: 0,
+    });
+    assert_eq!(format!("{receipt:?}"), "Mint(<redacted>)");
 }
 
 #[test]
@@ -41,11 +42,10 @@ fn receipt_outcome_debug_is_redacted() {
 )]
 fn lock_between_authorization_and_mint_clears_capability_grants_and_refuses_the_receipt() {
     use std::os::unix::fs::PermissionsExt;
-    use std::path::PathBuf;
     use std::sync::{Arc, Condvar};
     use std::time::Duration;
 
-    use crate::grants::{Registration, ScopeUse, SessionToken};
+    use crate::grants::{Registration, SessionToken};
     use crate::store::HumanSource;
 
     let directory = tempfile::tempdir();
@@ -60,7 +60,7 @@ fn lock_between_authorization_and_mint_clears_capability_grants_and_refuses_the_
     assert!(std::fs::write(&sops, "#!/bin/sh\nprintf 'CAP_BROWSER=value\\n'\n").is_ok());
     assert!(std::fs::set_permissions(&sops, std::fs::Permissions::from_mode(0o700)).is_ok());
     let config = crate::Config {
-        socket_path: PathBuf::from("/tmp/secretsd-dispatch-test.sock"),
+        socket_path: directory.path().join("secretsd.sock"),
         human_sources: vec![HumanSource {
             label: "test".to_owned(),
             dir: human_dir,
@@ -112,11 +112,11 @@ fn lock_between_authorization_and_mint_clears_capability_grants_and_refuses_the_
         .capability_grants
         .insert(cap.clone(), Instant::now() + Duration::from_secs(1));
     let epoch_before = super::super::lock_state(&shared.0).lock_epoch;
-    let worker_shared = Arc::clone(&shared);
-    let _worker = std::thread::spawn(move || super::super::worker(&worker_shared));
-    let decision = dispatch_access(&shared, &access, ScopeUse::Secret, false, true, &caller);
+    super::super::worker::start(&shared);
+    let stamp = super::super::lock_state(&shared.0).registry.watermark();
+    let decision = dispatch_access(&shared, &access, GrantAction::Authorize, &caller, stamp);
     assert!(decision.request_id.is_some());
-    assert!(matches!(&decision.outcome, Outcome::Fields(_)));
+    assert!(matches!(&decision.outcome, Outcome::Grant(_)));
     let (entered_tx, entered_rx) = mpsc::sync_channel(0);
     let (resume_tx, resume_rx) = mpsc::sync_channel(0);
     let mut pause = mint_pause()
@@ -128,10 +128,7 @@ fn lock_between_authorization_and_mint_clears_capability_grants_and_refuses_the_
         resume: resume_rx,
     });
     drop(pause);
-    let shared_for_authorize = Arc::clone(&shared);
-    let authorizer = std::thread::spawn(move || {
-        finish_authorization(&shared_for_authorize, &cap, epoch_before, decision)
-    });
+    let authorizer = std::thread::spawn(move || finish_authorization(cap, epoch_before, decision));
     assert!(entered_rx.recv_timeout(Duration::from_secs(1)).is_ok());
     lock(&shared);
     assert_eq!(
@@ -144,10 +141,14 @@ fn lock_between_authorization_and_mint_clears_capability_grants_and_refuses_the_
     let Ok(decision) = result else {
         return;
     };
-    assert!(matches!(
-        decision.outcome,
-        Outcome::Failed(ErrCode::Denied, "locked during authorization")
-    ));
+    let (server, mut client) = std::os::unix::net::UnixStream::pair().unwrap();
+    let (code, bytes, sent) = reply::deliver(&server, &shared, decision.outcome, |_, _| {});
+    assert_eq!(code, "DENIED");
+    assert!(bytes.is_none() && sent.is_ok());
+    drop(server);
+    let mut response = String::new();
+    std::io::Read::read_to_string(&mut client, &mut response).unwrap();
+    assert!(response.starts_with("ERR\tDENIED\t"));
 }
 
 fn omp_with_wrong_start(
@@ -163,7 +164,6 @@ fn omp_with_wrong_start(
 #[cfg_attr(miri, ignore)]
 fn omp_scope_wrong_start_denies_after_one_successful_decrypt_without_a_receipt() {
     use std::os::unix::fs::PermissionsExt;
-    use std::path::PathBuf;
     use std::sync::{Arc, Condvar};
     use std::time::Duration;
 
@@ -182,7 +182,7 @@ fn omp_scope_wrong_start_denies_after_one_successful_decrypt_without_a_receipt()
     .unwrap();
     std::fs::set_permissions(&sops, std::fs::Permissions::from_mode(0o700)).unwrap();
     let config = crate::Config {
-        socket_path: PathBuf::from("/tmp/secretsd-omp-scope-test.sock"),
+        socket_path: directory.path().join("secretsd.sock"),
         human_sources: vec![HumanSource {
             label: "test".to_owned(),
             dir: human_dir,
@@ -202,16 +202,22 @@ fn omp_scope_wrong_start_denies_after_one_successful_decrypt_without_a_receipt()
     state.registry = Registry::new_with_omp_locator("test-boot".to_owned(), omp_with_wrong_start);
     let shared = Arc::new((Mutex::new(state), Condvar::new()));
     let caller = crate::peer::ChildPeer::spawn();
-    let worker_shared = Arc::clone(&shared);
-    let _worker = std::thread::spawn(move || super::super::worker(&worker_shared));
+    super::super::worker::start(&shared);
 
-    let decision = authorize(&shared, "browser", None, None, caller.identity());
+    let decision = authorize(
+        &shared,
+        "browser",
+        None,
+        None,
+        caller.identity(),
+        RegistrationId::default(),
+    );
 
     assert!(matches!(
         &decision.outcome,
         Outcome::Failed(ErrCode::Denied, _)
     ));
-    assert!(!matches!(&decision.outcome, Outcome::Receipt(_)));
+    assert!(!matches!(&decision.outcome, Outcome::Mint(_)));
     assert_eq!(
         std::fs::read_to_string(format!("{}.calls", sops.display()))
             .unwrap_or_default()

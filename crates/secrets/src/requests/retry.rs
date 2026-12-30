@@ -2,6 +2,7 @@ use std::time::{Duration, Instant};
 
 use super::queue::PendingRequest;
 use super::{Queue, RequestId, RequestState};
+use crate::proto::ErrCode;
 
 /// Least time a request waits after a failed attempt before its next one, even
 /// when the cooldown is shorter. A failure that returns at once (an absent PC/SC
@@ -31,10 +32,21 @@ impl Queue {
         self.limits.cooldown.max(MIN_RETRY_DELAY)
     }
 
+    #[cfg(test)]
+    pub(crate) fn retry(&mut self, id: RequestId, now: Instant) -> bool {
+        self.finish(id, now);
+        self.retry_after_cleanup(id, now, ErrCode::Internal)
+    }
+
     /// Move a failed decrypt to the queue tail after starting the cooldown.
     /// The request is not ready again until the cooldown or `MIN_RETRY_DELAY`,
     /// whichever is longer, has passed.
-    pub fn retry(&mut self, id: RequestId, now: Instant) -> bool {
+    pub(crate) fn retry_after_cleanup(
+        &mut self,
+        id: RequestId,
+        now: Instant,
+        error: ErrCode,
+    ) -> bool {
         let Some(index) = self.requests.iter().position(|request| request.id == id) else {
             return false;
         };
@@ -49,8 +61,9 @@ impl Queue {
         request.state = RequestState::Pending;
         request.attempts = request.attempts.saturating_add(1);
         request.retried_at = Some(now);
+        request.last_failure = Some(error);
         self.requests.push(request);
-        self.finish(id, now);
+
         true
     }
 }

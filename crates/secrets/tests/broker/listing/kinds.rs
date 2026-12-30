@@ -21,45 +21,49 @@ fn a_request_waiting_on_sops_gives_one_request_row_with_its_id() {
 }
 
 #[test]
-fn a_receipt_after_its_session_ends_gives_one_receipt_row() {
+fn retiring_a_session_removes_its_receipt() {
     let harness = Harness::start(&["CAP_BROWSER"]);
     register(&harness);
     let receipt = authorize(&harness);
-    unregister(&harness);
 
     let (answer, seconds) = grants(&harness);
 
     assert_eq!(
         answer,
-        format!("{KIND}receipt\tbrowser\t-\tunredeemed\tNs\n")
+        format!("{SECRET_GRANT}CAP_BROWSER\tsession\tNs\n\n{KIND}receipt\tbrowser\t-\tunredeemed\tNs\n")
     );
     assert!(!answer.contains(&receipt), "the listing named the receipt");
     assert!(
-        matches!(seconds.as_slice(), [secs] if *secs <= 60),
+        matches!(seconds.as_slice(), [grant, receipt] if *grant > 43_000 && *receipt <= 60),
         "{seconds:?}"
     );
+    unregister(&harness);
+    assert_eq!(grants(&harness), ("no active grants\n".to_owned(), vec![]));
+    let (reply, _) = harness.send(&format!("REDEEM\treceipt={receipt}\tcap=browser"));
+    assert!(reply.starts_with("ERR\tDENIED\t"));
     drop(harness);
 }
 
 #[test]
-fn a_capability_grant_after_its_session_ends_gives_one_capability_row() {
+fn retiring_an_exporter_removes_its_capability_grant() {
     let harness = Harness::start(&["CAP_BROWSER"]);
     register(&harness);
     let receipt = authorize(&harness);
     redeem(&harness, &receipt);
-    unregister(&harness);
 
     let (answer, seconds) = grants(&harness);
 
     assert_eq!(
         answer,
-        format!("{KIND}capability\tbrowser\t-\tactive\tNs\n")
+        format!("{SECRET_GRANT}CAP_BROWSER\tsession\tNs\n\n{KIND}capability\tbrowser\t-\tactive\tNs\n")
     );
     // The harness's 12 h maximum grant: the row counts down from it.
     assert!(
-        matches!(seconds.as_slice(), [secs] if *secs > 43_000),
+        matches!(seconds.as_slice(), [grant, capability] if *grant > 43_000 && *capability > 43_000),
         "{seconds:?}"
     );
+    unregister(&harness);
+    assert_eq!(grants(&harness), ("no active grants\n".to_owned(), vec![]));
     drop(harness);
 }
 

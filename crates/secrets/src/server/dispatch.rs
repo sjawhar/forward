@@ -1,28 +1,26 @@
 use std::fmt;
 
-use zeroize::Zeroizing;
-
-use super::approval::dispatch_access;
-use super::{Shared, lock_state};
-use crate::grants::{ScopeKind, ScopeUse};
+use super::Shared;
+use super::approval::{GrantAction, dispatch_access};
+use super::reply::{GrantReply, MintReply, RedeemReply};
+use crate::grants::{RegistrationId, ScopeKind};
 use crate::proto::{ErrCode, PROTOCOL_VERSION, Request};
 use crate::requests::RequestId;
-use crate::secret::SecretBytes;
 
 mod capability;
 mod control;
 
 #[cfg(test)]
-use capability::{MintPause, finish_authorization, mint_pause, receipt_mint_failure};
+use capability::{MintPause, finish_authorization, mint_pause};
 use capability::{authorize, redeem};
-use control::{deny, grants, lock, register, unregister};
+use control::{deny, lock, register, unregister};
 
 pub(super) enum Outcome {
     Ok,
-    Fields(String),
-    Payload(Vec<u8>),
-    Bytes(SecretBytes),
-    Receipt(Zeroizing<String>),
+    Hello,
+    Grant(GrantReply),
+    Mint(MintReply),
+    Redeem(RedeemReply),
     Failed(ErrCode, &'static str),
 }
 
@@ -30,39 +28,15 @@ impl fmt::Debug for Outcome {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Ok => formatter.write_str("Ok"),
-            Self::Fields(fields) => formatter.debug_tuple("Fields").field(fields).finish(),
-            Self::Payload(payload) => formatter.debug_tuple("Payload").field(payload).finish(),
-            Self::Bytes(value) => formatter.debug_tuple("Bytes").field(value).finish(),
-            Self::Receipt(_) => formatter.write_str("Receipt(<redacted>)"),
+            Self::Hello => formatter.write_str("Hello"),
+            Self::Grant(_) => formatter.write_str("Grant"),
+            Self::Mint(_) => formatter.write_str("Mint(<redacted>)"),
+            Self::Redeem(_) => formatter.write_str("Redeem(<redacted>)"),
             Self::Failed(code, message) => formatter
                 .debug_tuple("Failed")
                 .field(code)
                 .field(message)
                 .finish(),
-        }
-    }
-}
-
-impl Outcome {
-    /// How many secret bytes were handed to the client, if any.
-    ///
-    /// A release served from a live grant asks nothing of the human and produces
-    /// no hardware prompt, so this is the only record that the value moved.
-    pub(super) fn released_bytes(&self) -> Option<usize> {
-        match self {
-            Self::Bytes(value) => Some(value.as_slice().len()),
-            Self::Ok | Self::Fields(_) | Self::Payload(_) | Self::Receipt(_) | Self::Failed(..) => {
-                None
-            }
-        }
-    }
-
-    pub(super) const fn decision(&self) -> &'static str {
-        match self {
-            Self::Ok | Self::Fields(_) | Self::Payload(_) | Self::Bytes(_) | Self::Receipt(_) => {
-                "ok"
-            }
-            Self::Failed(code, _) => code.wire(),
         }
     }
 }
@@ -92,19 +66,11 @@ pub(super) fn dispatch(
     request: Request,
     shared: &Shared,
     caller: &crate::peer::PeerIdentity,
+    stamp: RegistrationId,
 ) -> Decision {
     match request {
         Request::Hello { version } => Decision::new(if version == PROTOCOL_VERSION {
-            // Reported so a harness can tell "same daemon" from "restarted
-            // daemon" and re-register before its requests start failing.
-            let (mutex, _) = &**shared;
-            let state = lock_state(mutex);
-            let fields = format!(
-                "version={PROTOCOL_VERSION} instance={} epoch={}",
-                state.instance, state.lock_epoch
-            );
-            drop(state);
-            Outcome::Fields(fields)
+            Outcome::Hello
         } else {
             Outcome::Failed(ErrCode::VersionMismatch, "unsupported protocol version")
         }),
@@ -112,8 +78,8 @@ pub(super) fn dispatch(
             token_hex,
             session,
             pid: _wire_pid,
-        } => register(shared, &token_hex, &session, caller.clone()),
-        Request::Unregister { session } => unregister(shared, &session, caller),
+        } => register(shared, &token_hex, &session, caller, stamp),
+        Request::Unregister { session } => unregister(shared, &session, caller, stamp),
         Request::Get { key, .. } | Request::RequestGrant { key, .. }
             if key.starts_with(crate::capability::CAPABILITY_KEY_PREFIX) =>
         {
@@ -134,7 +100,7 @@ pub(super) fn dispatch(
                 tty,
                 requested_ttl: ttl_secs,
             };
-            dispatch_access(shared, &access, ScopeUse::Secret, true, false, caller)
+            dispatch_access(shared, &access, GrantAction::Read, caller, stamp)
         }
         Request::RequestGrant {
             key,
@@ -148,20 +114,19 @@ pub(super) fn dispatch(
                 tty,
                 requested_ttl: ttl_secs,
             };
-            dispatch_access(shared, &access, ScopeUse::Secret, false, false, caller)
+            dispatch_access(shared, &access, GrantAction::Request, caller, stamp)
         }
-        Request::Grants => grants(shared),
         Request::Deny { id } => deny(shared, id),
         Request::Lock => lock(shared),
-        Request::Subscribe => Decision::new(Outcome::Failed(
+        Request::Grants | Request::Subscribe => Decision::new(Outcome::Failed(
             ErrCode::BadRequest,
-            "subscription is connection-scoped",
+            "request is connection-scoped",
         )),
         Request::Authorize {
             cap,
             token_hex,
             tty,
-        } => authorize(shared, &cap, token_hex, tty, caller),
+        } => authorize(shared, &cap, token_hex, tty, caller, stamp),
         Request::Redeem { receipt_hex, cap } => redeem(shared, &receipt_hex, &cap),
     }
 }

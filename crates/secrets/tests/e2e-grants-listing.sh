@@ -18,10 +18,11 @@
 #   2 while-authorize-waits       one `request` row for CAP_BROWSER, while the
 #                                 AUTHORIZE decrypt waits on the fake sops
 #   3 after-authorize             a CAP_BROWSER secret grant and one `receipt` row
-#   4 after-unregister            only the `receipt` row
-#   5 after-redeem                only one `capability` row
-#   6 after-register-and-request  the step-6 key's secret grant and the
+#   4 after-unregister            exactly `no active grants`; the retired
+#                                 receipt is also refused on redemption
+#   5 after-redeem                a fresh CAP_BROWSER secret grant and one
 #                                 `capability` row
+#   6 after-register-and-request  both secret grants and the `capability` row
 #   7 after-lock                  exactly `no active grants`
 #
 # Each step prints the stdout of `CLIENT grants` unchanged between
@@ -302,6 +303,8 @@ env -i PATH="$PATH" perl -e '
         spawn(sub { put("authorize", frame("AUTHORIZE\tcap=browser\ttoken=$token1")) });
       } elsif ($name eq "unregister") {
         put("unregister", frame("UNREGISTER\tsession=$session1"));
+      } elsif ($name eq "register-1") {
+        put("reregister-1", frame("REGISTER\ttoken=$token1\tsession=$session1\tpid=$$"));
       } elsif ($name eq "register-2") {
         put("register-2", frame("REGISTER\ttoken=$token2\tsession=$session2\tpid=$$"));
       } elsif ($name eq "get") {
@@ -441,10 +444,18 @@ else
   why+=("UNREGISTER was not answered within ${wait_secs}s")
 fi
 show_grants 4
-if expect "^${kind_header}${receipt_row}\$" 'only a KIND table with one receipt row for browser'; then
-  within "${BASH_REMATCH[1]}" 0 "$receipt_ttl_secs" 'the receipt'
+[[ "$answer" == "$nothing_live" ]] || why+=("expected retired receipt and grant to be absent")
+if [[ "$(redeem 2>"$out/retired-redeem.err")" != $'ERR\tDENIED\t'* ]]; then
+  why+=("expected a refusal when redeeming the retired receipt")
 fi
 verdict 4
+
+ask register-1
+await -e "$out/reregister-1" || fail "the driver did not re-register the retired name"
+[[ "$(<"$out/reregister-1")" == OK ]] || fail "the driver could not re-register the retired name"
+rm -- "$out/authorize"
+ask authorize
+await -e "$out/authorize" || fail "the replacement authorization did not finish"
 
 redeem_status=0
 redeemed="$(redeem 2>"$out/redeem.err")" || redeem_status=$?
@@ -454,8 +465,10 @@ elif [[ "$redeemed" != $'OK\tstatus=redeemed'* ]]; then
   why+=("REDEEM was answered [$(oneline "$redeemed")]")
 fi
 show_grants 5
-if expect "^${kind_header}${capability_row}\$" 'only a KIND table with one capability row for browser'; then
-  within "${BASH_REMATCH[1]}" "$grant_low" "$max_grant_secs" 'the capability grant'
+if expect "^${secret_header}${cap_key}${t}session${t}([0-9]+)s${nl}${nl}${kind_header}${capability_row}\$" \
+  'a capability ceremony grant and one redeemed capability row for browser'; then
+  within "${BASH_REMATCH[1]}" "$grant_low" "$max_grant_secs" 'the ceremony grant'
+  within "${BASH_REMATCH[2]}" "$grant_low" "$max_grant_secs" 'the capability grant'
 fi
 verdict 5
 
@@ -474,10 +487,11 @@ else
   why+=("get $human_key did not finish within ${wait_secs}s")
 fi
 show_grants 6
-if expect "^${secret_header}${human_key}${t}session${t}([0-9]+)s${nl}${nl}${kind_header}${capability_row}\$" \
-  "a $human_key secret grant in scope session, then a KIND table with one capability row"; then
-  within "${BASH_REMATCH[1]}" "$grant_low" "$max_grant_secs" "the $human_key grant"
-  within "${BASH_REMATCH[2]}" "$grant_low" "$max_grant_secs" 'the capability grant'
+if expect "^${secret_header}${cap_key}${t}session${t}([0-9]+)s${nl}${human_key}${t}session${t}([0-9]+)s${nl}${nl}${kind_header}${capability_row}\$" \
+  "two secret grant rows, then a KIND table with one capability row"; then
+  within "${BASH_REMATCH[1]}" "$grant_low" "$max_grant_secs" 'the ceremony grant'
+  within "${BASH_REMATCH[2]}" "$grant_low" "$max_grant_secs" "the $human_key grant"
+  within "${BASH_REMATCH[3]}" "$grant_low" "$max_grant_secs" 'the capability grant'
 fi
 if ((${#extra_bins[@]} > 0)); then
   ask extras

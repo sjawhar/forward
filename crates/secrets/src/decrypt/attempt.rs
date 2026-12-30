@@ -1,14 +1,15 @@
+use super::RetryKind;
 use crate::proto::ErrCode;
 
 /// One decrypt attempt's stable result for the approval worker.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 #[allow(
     clippy::redundant_pub_crate,
     reason = "the worker needs this crate-private error through decrypt's private module"
 )]
 pub(crate) struct AttemptError {
     pub(crate) code: ErrCode,
-    pub(crate) retryable: bool,
+    pub(crate) retry: RetryKind,
     pub(crate) label: &'static str,
 }
 
@@ -16,7 +17,7 @@ impl AttemptError {
     pub(crate) const fn non_retryable(code: ErrCode, label: &'static str) -> Self {
         Self {
             code,
-            retryable: false,
+            retry: RetryKind::Never,
             label,
         }
     }
@@ -24,7 +25,7 @@ impl AttemptError {
     pub(crate) const fn unreachable_probe() -> Self {
         Self {
             code: ErrCode::YubikeyUnreachable,
-            retryable: true,
+            retry: RetryKind::Reachability,
             label: "yubikey-unreachable-probe",
         }
     }

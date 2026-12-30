@@ -1,17 +1,27 @@
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use containment::omp::OmpProcess;
-
-use super::{GrantOrigin, Scope, SessionToken};
+use super::{GrantOrigin, RegistrationId, Scope};
 use crate::secret::{SecretBytes, SecretName};
 use crate::store::FileIdentity;
 
+/// Retained by waiters and prepared replies across grant replacement.
+#[derive(Debug, Clone)]
+pub(crate) struct GrantId(Arc<()>);
+
+impl GrantId {
+    pub(crate) fn matches(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 #[derive(Debug)]
-pub(super) struct Grant {
+pub(crate) struct Grant {
+    pub(crate) id: GrantId,
     scope: Scope,
     key: SecretName,
-    value: SecretBytes,
-    origin: GrantOrigin,
+    pub(crate) value: SecretBytes,
+    pub(crate) origin: GrantOrigin,
     created: Instant,
     /// This grant's own backstop lifetime, already capped by the caller
     /// (`worker::effective_grant_ttl`) before it reaches `insert`.
@@ -19,6 +29,12 @@ pub(super) struct Grant {
 }
 
 impl Grant {
+    pub(crate) fn remaining_secs(&self, now: Instant) -> u64 {
+        self.ttl
+            .saturating_sub(now.duration_since(self.created))
+            .as_secs()
+    }
+
     /// Whether this grant has not outlived its own recorded `ttl` at `now`.
     fn is_live(&self, now: Instant) -> bool {
         now.duration_since(self.created) < self.ttl
@@ -58,6 +74,12 @@ impl GrantTable {
             })
     }
 
+    pub(crate) fn get(&self, scope: &Scope, key: &SecretName, now: Instant) -> Option<&Grant> {
+        self.grants
+            .iter()
+            .find(|grant| grant.scope == *scope && grant.key == *key && grant.is_live(now))
+    }
+
     /// A live grant's remaining lifetime in whole seconds, or `None` if it is
     /// missing or has already outlived its own recorded `ttl`.
     pub fn remaining_secs(&self, scope: &Scope, key: &SecretName, now: Instant) -> Option<u64> {
@@ -81,10 +103,12 @@ impl GrantTable {
         created: Instant,
         origin: GrantOrigin,
         ttl: Duration,
-    ) {
+    ) -> GrantId {
+        let id = GrantId(Arc::new(()));
         self.grants
             .retain(|grant| !(grant.scope == scope && grant.key == key));
         self.grants.push(Grant {
+            id: id.clone(),
             scope,
             key,
             value,
@@ -92,6 +116,7 @@ impl GrantTable {
             created,
             ttl,
         });
+        id
     }
 
     /// Revoke one scope/key grant, zeroizing its cached plaintext.
@@ -105,10 +130,9 @@ impl GrantTable {
         self.grants.retain(|grant| grant.scope != *scope);
     }
 
-    /// Revoke every grant belonging to any of these session tokens.
-    pub fn revoke_tokens(&mut self, tokens: &[SessionToken]) {
+    pub(crate) fn revoke_registrations(&mut self, ids: &[RegistrationId]) {
         self.grants.retain(|grant| match &grant.scope {
-            Scope::Session(token) => !tokens.contains(token),
+            Scope::Session(id) => !ids.contains(id),
             Scope::Tty { .. } | Scope::Omp { .. } => true,
         });
     }
@@ -126,13 +150,38 @@ impl GrantTable {
         self.grants.clear();
     }
 
-    /// Revoke tokenless grants whose backing scope vanished.
-    pub fn revoke_vanished_scopes(&mut self) {
-        self.grants.retain(|grant| match &grant.scope {
-            Scope::Session(_) => true,
-            Scope::Tty { instance, .. } => instance.is_live(),
-            Scope::Omp { pid, start } => OmpProcess::new(*pid, *start).is_running(),
-        });
+    pub(crate) fn tokenless_scopes(&self) -> Vec<(Scope, Vec<GrantId>)> {
+        let mut scopes = Vec::<(Scope, Vec<GrantId>)>::new();
+        for grant in self
+            .grants
+            .iter()
+            .filter(|grant| grant.scope.registration().is_none())
+        {
+            if let Some((_, ids)) = scopes.iter_mut().find(|(scope, _)| *scope == grant.scope) {
+                ids.push(grant.id.clone());
+            } else {
+                scopes.push((grant.scope.clone(), vec![grant.id.clone()]));
+            }
+        }
+        scopes
+    }
+
+    pub(crate) fn ids_for_scope(&self, scope: &Scope) -> Vec<GrantId> {
+        self.grants
+            .iter()
+            .filter(|grant| &grant.scope == scope)
+            .map(|grant| grant.id.clone())
+            .collect()
+    }
+
+    pub(crate) fn revoke_ids(&mut self, ids: &[GrantId]) {
+        self.grants
+            .retain(|grant| !ids.iter().any(|id| id.matches(&grant.id)));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn revoke_vanished_scopes(&mut self) {
+        self.grants.retain(|grant| grant.scope.tokenless_active());
     }
 
     /// Whether any grant is live.

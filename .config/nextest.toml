@@ -16,3 +16,14 @@ serial-daemon = { max-threads = 1 }
 [[profile.default.overrides]]
 filter = 'binary(daemon) or binary(pcsc) or binary(pulse)'
 test-group = 'serial-daemon'
+
+# The secrets broker and client tests wait on events, with no time limit of
+# their own: a marker published, a request or child ended, a decrypt attempt
+# logged, the daemon's socket listening (crates/secrets/tests/broker/runtime/faults.rs).
+# A limit in the test would fail a healthy run on a slow enough box, so the
+# hang limit is here instead. It ends a test whose event never comes; no test
+# in these two binaries runs for more than seconds. The end-to-end binaries are
+# left out: e2e-sysbox-peer.sh may pull a container image first.
+[[profile.default.overrides]]
+filter = 'package(secrets) and (binary(broker) or binary(client))'
+slow-timeout = { period = "60s", terminate-after = 3 }

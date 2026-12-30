@@ -7,76 +7,16 @@ use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use nix::fcntl::{OFlag, openat};
+use nix::fcntl::{OFlag, open, openat};
 use nix::sys::stat::{Mode, SFlag, fstat};
 
 use crate::audit::sanitize_audit_value;
 use crate::proto::ErrCode;
 use crate::secret::{HumanFileName, SecretName, parse_human_file_name};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(
-    clippy::exhaustive_structs,
-    reason = "timestamp fields are deliberately limited to fstat identity comparisons"
-)]
-/// A modification or status-change timestamp captured from `fstat`.
-pub struct FileTimestamp {
-    seconds: nix::libc::time_t,
-    nanoseconds: nix::libc::c_long,
-}
+mod identity;
 
-impl FileTimestamp {
-    /// Construct a timestamp from its seconds and nanoseconds components.
-    pub const fn new(seconds: nix::libc::time_t, nanoseconds: nix::libc::c_long) -> Self {
-        Self {
-            seconds,
-            nanoseconds,
-        }
-    }
-}
-
-/// Metadata from `fstat` on the exact ciphertext file selected for decryption.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(
-    clippy::exhaustive_structs,
-    reason = "file identity fields are deliberately limited to the stale-grant comparison contract"
-)]
-pub struct FileIdentity {
-    device: nix::libc::dev_t,
-    inode: nix::libc::ino_t,
-    size: nix::libc::off_t,
-    modified: FileTimestamp,
-    changed: FileTimestamp,
-}
-
-impl FileIdentity {
-    /// Construct the identity fields captured from a file descriptor's `fstat` result.
-    pub const fn new(
-        device: nix::libc::dev_t,
-        inode: nix::libc::ino_t,
-        size: nix::libc::off_t,
-        modified: FileTimestamp,
-        changed: FileTimestamp,
-    ) -> Self {
-        Self {
-            device,
-            inode,
-            size,
-            modified,
-            changed,
-        }
-    }
-
-    const fn from_stat(stat: &nix::sys::stat::FileStat) -> Self {
-        Self::new(
-            stat.st_dev,
-            stat.st_ino,
-            stat.st_size,
-            FileTimestamp::new(stat.st_mtime, stat.st_mtime_nsec),
-            FileTimestamp::new(stat.st_ctime, stat.st_ctime_nsec),
-        )
-    }
-}
+pub use identity::{FileIdentity, FileTimestamp};
 
 /// A named directory containing human-tier ciphertext files.
 #[derive(Debug, Clone)]
@@ -174,11 +114,16 @@ impl HumanStore {
             [candidate] => candidate,
             [..] => return Err(ErrCode::AmbiguousKey),
         };
-        let dir = std::fs::File::open(&candidate.dir).map_err(|_| ErrCode::NotHumanKey)?;
+        let dir = open(
+            &candidate.dir,
+            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|_| ErrCode::NotHumanKey)?;
         let owned_fd = openat(
             &dir,
             candidate.file_name.as_str(),
-            OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC | OFlag::O_NONBLOCK,
             Mode::empty(),
         )
         .map_err(|_| ErrCode::NotHumanKey)?;
@@ -186,7 +131,7 @@ impl HumanStore {
         // by type and this needs no unsafe conversion.
         let file = std::fs::File::from(owned_fd);
         let stat = fstat(&file).map_err(|_| ErrCode::NotHumanKey)?;
-        if !SFlag::from_bits_truncate(stat.st_mode).contains(SFlag::S_IFREG) {
+        if SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT != SFlag::S_IFREG {
             return Err(ErrCode::NotHumanKey);
         }
         Ok(OpenedHumanFile {
