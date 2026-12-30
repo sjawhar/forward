@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 use super::render;
 use crate::capability::Capability;
 use crate::capability_grants::CapabilityGrantTable;
-use crate::grants::{GrantOrigin, GrantTable, Scope, SessionToken};
+use crate::grants::{GrantOrigin, GrantTable, RegistrationId, Scope};
 use crate::receipts::{RECEIPT_TTL, ReceiptTable};
 use crate::requests::{Queue, QueueLimits, RequestId, RequestState};
 use crate::secret::{SecretBytes, SecretName};
@@ -79,8 +79,8 @@ pub(crate) fn name(raw: &str) -> SecretName {
     SecretName::parse(raw).unwrap()
 }
 
-pub(crate) fn session() -> Scope {
-    Scope::Session(SessionToken::parse_hex(TOKEN_HEX).unwrap())
+pub(crate) const fn session() -> Scope {
+    Scope::Session(RegistrationId(1))
 }
 
 pub(crate) fn browser() -> Capability {

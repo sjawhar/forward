@@ -3,6 +3,14 @@
 //! names when `secrets grants` lists its scope (`Scope::label`). One
 //! implementation so these surfaces can never drift apart.
 
+#[allow(
+    clippy::redundant_pub_crate,
+    reason = "the types in this module cross crate-internal boundaries"
+)]
+mod writer;
+
+pub(crate) use writer::AuditWriter;
+
 pub(crate) const MAX_AUDIT_VALUE_BYTES: usize = 256;
 
 fn append_audit_piece(rendered: &mut String, piece: &str) -> bool {

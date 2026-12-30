@@ -3,7 +3,7 @@ use std::fmt;
 use zeroize::Zeroizing;
 
 use super::super::{Shared, lock_state};
-use crate::grants::{Scope, ScopeUse, SessionToken};
+use crate::grants::{RegistrationId, Scope, ScopeUse, SessionToken};
 use crate::proto::ErrCode;
 use crate::secret::SecretName;
 
@@ -33,6 +33,7 @@ pub(super) fn resolve_access(
     access: &Access,
     caller: &crate::peer::PeerIdentity,
     use_: ScopeUse,
+    stamp: RegistrationId,
 ) -> Result<(Scope, SecretName), ErrCode> {
     let key = SecretName::parse(&access.key)?;
     let token = access
@@ -41,20 +42,39 @@ pub(super) fn resolve_access(
         .map(|token_hex| SessionToken::parse_hex(token_hex.as_str()))
         .transpose()?;
     let (mutex, _) = &**shared;
-    // A tokenless terminal opens the submitted path, which can block, so it is
-    // resolved outside `State`. A session can claim the terminal meanwhile, so
-    // the agent terminal check runs again after the open.
-    if let (None, Some(tty)) = (&token, access.tty.as_deref()) {
-        let terminals = lock_state(mutex).registry.tokenless_terminal(tty)?;
-        let scope = terminals.resolve(tty)?;
-        lock_state(mutex).registry.tokenless_terminal(tty)?;
+    let Some(token) = token else {
+        // Opening a terminal path or walking the caller's ancestry can block,
+        // so the scope is resolved outside `State`. A session can claim the
+        // terminal meanwhile, so the agent terminal check runs again after it.
+        let scope = lock_state(mutex)
+            .registry
+            .tokenless_scope(access.tty.as_deref(), use_)?;
+        let scope = scope.resolve(caller)?;
+        if let Some(tty) = access.tty.as_deref() {
+            lock_state(mutex).registry.tokenless_terminal(tty)?;
+        }
         return Ok((scope, key));
+    };
+    let (id, root) = lock_state(mutex)
+        .registry
+        .registration(&token)
+        .filter(|row| row.id <= stamp)
+        .map(|row| (row.id, row.registration.root.clone()))
+        .ok_or(ErrCode::UnknownToken)?;
+    if !caller.descends_from(&root) {
+        return Err(ErrCode::ForeignCaller);
     }
     let mut state = lock_state(mutex);
-    let scope =
-        state
-            .registry
-            .resolve(token.as_ref(), access.tty.as_deref(), Some(caller), use_)?;
+    if state.registry.by_id(id).is_none() {
+        return Err(ErrCode::UnknownToken);
+    }
+    if !root.is_running() || !caller.is_running() {
+        return Err(ErrCode::ForeignCaller);
+    }
+    state.registry.learn_agent_tty(access.tty.as_deref());
     drop(state);
-    Ok((scope, key))
+    Ok((Scope::Session(id), key))
 }
+
+#[cfg(test)]
+mod tests;

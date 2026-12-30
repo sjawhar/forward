@@ -54,11 +54,15 @@ fn redeeming_seeded_receipt_scans_and_consumes_it() {
                 id: Zeroizing::new(vec![0x42; RECEIPT_LEN].into_boxed_slice()),
                 cap: browser,
                 minted: now,
+                origin: None,
+                lock_epoch: 0,
             },
             Entry {
                 id: Zeroizing::new(vec![0x24; RECEIPT_LEN].into_boxed_slice()),
                 cap: admin,
                 minted: now,
+                origin: None,
+                lock_epoch: 0,
             },
         ],
     };
@@ -89,6 +93,8 @@ fn mismatched_capability_does_not_consume_a_receipt() {
             id: Zeroizing::new(vec![0x42; RECEIPT_LEN].into_boxed_slice()),
             cap: browser.clone(),
             minted: now,
+            origin: None,
+            lock_epoch: 0,
         }],
     };
 
@@ -149,7 +155,10 @@ fn mint_at_capacity_refuses_without_revoking_receipts() {
         receipts.push(table.mint(&cap, now).unwrap());
     }
 
-    let error = table.mint(&cap, now).unwrap_err();
+    let candidate = ReceiptCandidate(Zeroizing::new(vec![1_u8; RECEIPT_LEN].into_boxed_slice()));
+    let error = table
+        .insert(candidate, cap.clone(), None, 0, now)
+        .unwrap_err();
 
     assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
     for receipt in receipts {
@@ -185,10 +194,13 @@ fn mint_refuses_an_over_capacity_table_without_reducing_it() {
             id: Zeroizing::new(vec![0_u8; RECEIPT_LEN].into_boxed_slice()),
             cap: cap.clone(),
             minted: now,
+            origin: None,
+            lock_epoch: 0,
         });
     }
 
-    let error = table.mint(&cap, now).unwrap_err();
+    let candidate = ReceiptCandidate(Zeroizing::new(vec![1_u8; RECEIPT_LEN].into_boxed_slice()));
+    let error = table.insert(candidate, cap, None, 0, now).unwrap_err();
 
     assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
     assert_eq!(table.entries.len(), MAX_RECEIPTS + 1);

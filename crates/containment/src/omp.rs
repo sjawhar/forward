@@ -154,9 +154,8 @@ fn read_process_state(pid: u32) -> Option<(u64, char)> {
 /// Parent, start time and the omp name test for `pid`, from one `stat` read,
 /// with an empty argv.
 ///
-/// The omp walk decides on the name in `stat` alone, and the broker runs it for
-/// every ancestor of a caller while it holds its state lock, so it reads each
-/// ancestor's `stat` only and never its command line.
+/// The omp walk reads each ancestor’s name and start time from `stat` in one
+/// read. It does not need the command line.
 pub(crate) fn stat_process(pid: u32) -> Option<Process> {
     read_stat(pid).map(|stat| Process {
         argv: Vec::new(),

@@ -5,7 +5,7 @@ use crate::store::{FileIdentity, FileTimestamp};
 fn lookup_returns_the_grant_source_label() {
     // Given: a grant associated with the source file that supplied its plaintext.
     let mut table = GrantTable::default();
-    let scope = Scope::Session(token(0xaa));
+    let scope = Scope::Session(RegistrationId(1));
     let key = name("K");
     table.insert(
         scope.clone(),
@@ -27,7 +27,7 @@ fn lookup_returns_the_grant_source_label() {
 fn lookup_retains_the_backing_file_identity() {
     // Given: a grant produced from one specific opened ciphertext file.
     let mut table = GrantTable::default();
-    let scope = Scope::Session(token(0xaa));
+    let scope = Scope::Session(RegistrationId(1));
     let key = name("K");
     let identity = FileIdentity::new(1, 2, 3, FileTimestamp::new(4, 5), FileTimestamp::new(6, 7));
     table.insert(
@@ -61,7 +61,7 @@ fn lookup_retains_the_backing_file_identity() {
 fn replacing_a_grant_replaces_its_source_label() {
     // Given: a cached grant sourced from one human file.
     let mut table = GrantTable::default();
-    let scope = Scope::Session(token(0xaa));
+    let scope = Scope::Session(RegistrationId(1));
     let key = name("K");
     table.insert(
         scope.clone(),
@@ -92,7 +92,7 @@ fn lookup_refuses_a_grant_that_has_outlived_its_own_recorded_ttl() {
     // Given: a grant inserted with a short ttl, before the worker's periodic
     // sweep has had a chance to revoke it.
     let mut table = GrantTable::default();
-    let scope = Scope::Session(token(0xaa));
+    let scope = Scope::Session(RegistrationId(1));
     let key = name("K");
     let now = Instant::now();
     table.insert(

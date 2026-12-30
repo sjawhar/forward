@@ -39,9 +39,10 @@ secrets keep working unattended with zero interaction, exactly as today.
   own backstop — 12h by default, or up to `SECRETSD_MAX_REQUESTED_GRANT_SECS`
   (24h by default) when the caller passed `secrets get KEY --ttl <duration>` —
   including while the user is away. This is deliberate: presence is proven at
-  grant time, not continuously. A silently crashed harness cannot send its
-  session-end event, and the broker has no death-watch fallback, so its grants
-  survive until their own backstop.
+  grant time. The daemon checks pinned owners during its ten-second heartbeat
+  and retires a session when the kernel confirms its owner has been reaped.
+  An unreadable descriptor, an unreaped process, and exec in the same PID
+  leave the registration in place.
 - **Open registration**: the broker socket is same-UID-open, so any process
   can register a token and pose as "a session". A forged registration cannot
   mint a grant — the touch requirement stands — but it can supply misleading
@@ -133,7 +134,23 @@ agent (OpenCode session)
 
 1. **`secrets`** (Rust, single binary): `secrets serve` holds grants and
    decrypted human-tier values in memory; runs the approval state machine;
-   performs sops decrypts; and logs everything to journald.
+   performs sops decrypts and queues diagnostics for a dedicated stderr
+   writer. It reports drops under backpressure. The daemon waits up to one
+   second for startup warnings before binding and for queued records and
+   the final diagnostic before returning.
+   `SIGTERM` or `SIGINT` only requests service shutdown. The protocol's
+   daemon-wide revocation command is `LOCK`. The acceptor closes the listener
+   and commits `State::stopping` under the state lock. That transition fences
+   new authority replies and hardware launch permits. Earlier sends and
+   permits keep their audit and cleanup obligations.
+   The daemon waits up to 250 ms for hardware cleanup
+   and reports a timeout if the slot is still occupied. Before exec, each
+   probe or decrypt publishes its process descriptor through a private
+   socket. On timeout, the daemon seals the socket and signals the exact
+   group through the descriptor. A child whose publication is refused
+   exits before exec. Group signaling via a process descriptor requires
+   Linux 6.9 or later. A reply already sent queues its audit entry before
+   the bounded drain.
    - Deps: std + `nix` (SO_PEERCRED for logging/UID check) + `zeroize` +
      `tracing`/`tracing-subscriber` + `subtle` + `toml`/`serde`. Serde parses only source-roots
      configuration (paths, never secret values); no serde/dotenv crates are on
@@ -143,7 +160,8 @@ agent (OpenCode session)
      logs/errors, zeroized buffers, `Restart=on-failure`.
    - Input validation: key names must match `[A-Za-z_][A-Za-z0-9_]*`; human-tier
      files opened via `openat` against the `secrets.human.d` directory with
-     `O_NOFOLLOW`, regular files only.
+     `O_NOFOLLOW | O_NONBLOCK`. The broker verifies the opened descriptor is
+     a regular file before starting sops.
    - Source roots are loaded from daemon-owned `config.toml`, by default at
      `~/.config/secretsd/config.toml`; `SECRETSD_CONFIG` selects an explicit
      configuration path. Each root contributes `secrets.env`,
@@ -271,17 +289,15 @@ caller whose name in `/proc/<pid>/stat` is exactly `omp`.
     (`Pid: -1`), nothing can descend from it and `resolve` already refuses
     every caller for want of a live root, so the identifier is free for the
     next process to claim — the ordinary restart, since a session killed
-    outright never sends `UNREGISTER`. "Gone" means exactly that report: an
-    exited but unreaped holder is still a pid, and so is a holder whose
-    descriptor the daemon merely failed to read, and neither releases the
-    session (`PinnedPeer::liveness`). A read that did not happen is not
-    evidence of death, and treating it as such would have let a daemon out of
-    descriptors hand away every live session.
-    Reclaiming means presenting a *new* token. Re-presenting the dead
-    session's existing token stays the idempotent no-op it has always been,
-    deliberately: adopting the dead root would hand that session's surviving
-    grants to whoever read its token file, with no touch. A new token displaces
-    the registration and revokes those grants first.
+    outright never sends `UNREGISTER`. An exited, unreaped holder retains its
+    name. An unreadable descriptor also leaves the registration in place
+    (`PinnedPeer::liveness`). The pidfd becomes readable at exit, so authority
+    checks can refuse a new action or a staged reply before reap
+    (`PinnedPeer::is_running`). A failed poll also refuses use while preserving
+    the registration.
+    Presenting the same token and name keeps the existing registration until
+    retirement. Once retired, either the same or a fresh token can register
+    that name with a new registration ID and fresh grant state.
   - **A recycled pid.** The daemon never compares a number it remembered. Both
     ends are pidfds it holds, so each read answers for the exact process that
     registered or connected, and a reaped holder reports `-1` rather than
@@ -298,13 +314,12 @@ caller whose name in `/proc/<pid>/stat` is exactly `omp`.
     reaped-holder rule covers it. A holder with no number in the daemon's
     namespace (`Pid: 0`) is not treated as dead either.
 
-  Refusals are reported as `FOREIGN_CALLER`, with a message naming the next
-  step, and logged with the session identifier and the pids the kernel will
-  still report for the caller and the holder. Before this check, a copy of a
-  live session that kept the session's own id took it silently: the displaced
-  session kept believing it was registered while every later request answered
-  `UNKNOWN_TOKEN`, which is how 59 of 153 live sessions lost their credentials
-  on 2026-11-07 (dispatch://INFRA-1644).
+  Ancestry refusals use `FOREIGN_CALLER`. At socket accept the broker captures
+  the latest committed registration ID. A request carrying a token can only
+  resolve a registration that existed at that boundary. Legacy commands that
+  target a newer row return `DENIED`. A frame still in the socket backlog gets
+  its boundary when the broker accepts it, so fresh credentials still matter
+  when a client can reconnect after replacement.
 
 - The token-file path is inherited by everything the session spawns (env), so
   session-owned jobs keep working as long as they remain inside the session's
@@ -347,19 +362,22 @@ caller whose name in `/proc/<pid>/stat` is exactly `omp`.
   never links it again, so a later request joins a held instance only when the
   held node is still linked after the new path was opened. A terminal that
   reuses a closed terminal's number is therefore a different scope and needs
-  its own touch, whether or not a sweep has run. The sweep and the check before
-  a grant is installed read the held node with `fstat`, not the path. At most
-  128 instances are held at once; a request for another gets
-  `TOO_MANY_PENDING`. A finished request keeps its terminal until it is pruned,
-  so a same-UID process that opens 128 terminals can hold that limit for up to
-  twice the request lifetime (the same-UID residual). Tokenless requests are
-  rejected outright from PTYs registered as agent-session ttys, and their scope
-  is retained in the journald audit event. That check compares the submitted
-  string, as before, so another spelling of an agent's path passes it. The
-  daemon does not check that the caller is on the terminal it names (the
-  same-UID residual above). A terminal that closes after the last check can
-  still race a send or a launch. The open runs on the request's connection
-  lane, so a path whose open blocks stalls that lane, not `State`.
+  its own touch, whether or not a sweep has run. Every check of a terminal
+  scope reads the held node with `fstat`, not the path, in a worker outside
+  `State`: the sweep, the delivery lookup, the retry preflight and sops
+  permit, and the validators that run before a grant is installed or a failed
+  attempt is requeued. At most 128 instances are held at once; a request for
+  another gets `TOO_MANY_PENDING`. A finished request keeps its terminal until
+  it is pruned, so a same-UID process that opens 128 terminals can hold that
+  limit for up to twice the request lifetime (the same-UID residual).
+  Tokenless requests are rejected outright from PTYs registered as
+  agent-session ttys, and their scope is retained in the journald audit
+  event. That check compares the submitted string, as before, so another
+  spelling of an agent's path passes it. The daemon does not check that the
+  caller is on the terminal it names (the same-UID residual above). A terminal
+  that closes after the last check can still race a send or a launch. The open
+  runs on the request's connection lane, so a path whose open blocks stalls
+  that lane, not `State`.
 - Requests from other-UID peers: refused by the socket node, which is owner-only
   (`S_IFSOCK`, this uid, mode exactly `0600`) from the moment it can be
   connected to — created under `umask 0177` on the bind path rather than
@@ -401,18 +419,30 @@ request → pending → decrypting → granted ──(session end | lock | its o
                         └─ non-retryable decrypt error → failed
 ```
 
-- State transitions are atomic with generation IDs. Deny, `LOCK`, and expiry
-  kill the decrypt child process group and discard late output. A `LOCK` also
-  denies a request waiting to retry after it has made an attempt. A retryable
-  hardware failure keeps its original deadline, moves the request to the back
-  of the queue, and starts the cooldown before another request can decrypt.
-  When the request's scope has ended by then (its session root, terminal or
-  omp process is gone), the failure denies the request instead. The retried
-  request waits the cooldown or 1 second, whichever is longer, before its next
-  attempt, so a failure that returns at once (no PC/SC socket, an instant sops
-  error) cannot re-run without pause for the whole time to live; other
-  requests wait only the cooldown. Deny, `LOCK`, and expiry still end it
-  during that wait.
+- The queue ties each attempt and reply to the registration that passed
+  ancestry. Denial, expiry, retirement and `LOCK` cancel its logical result
+  and wake waiters. `LOCK` also denies a pending retry and leaves untouched
+  requests queued. The attempt retains the single hardware slot until its
+  children are cleaned up. It checks permission before starting both the
+  reachability probe and sops, drains their output with size and time limits,
+  and measures cooldown from cleanup when a child started. A retry goes to
+  the back of the queue with its original deadline. It waits for both the
+  cooldown and a one-second minimum retry delay.
+  A tokenless request reserves a validation slot before touching hardware.
+  Separate workers check terminal or Oh My Pi process liveness after a
+  successful attempt. A separate pool checks terminal liveness before
+  requeueing a failed bridge probe or missed touch. If sops reports a
+  transport failure, the terminal request ends with `YUBIKEY_UNREACHABLE`.
+  When the hardware becomes available, the first eligible request in queue
+  order gets the turn. A selected terminal retry keeps that turn for a bounded
+  preflight check. The probe permit checks its deadline, and the sops permit
+  uses a new check after ciphertext open. Each check is bounded by one second
+  and the original request deadline. Redundant separators and `.` share a
+  reservation. It preserves `..` because a symlink can change where it resolves.
+  A lookup blocked in the kernel keeps its reservation and worker until it
+  returns. Success validation has eight active reservations and sixteen
+  workers. Retry-failure checks use four separate workers. An expired success
+  drops plaintext. Completion requires the same attempt and lock generation.
   Concurrent waiters are coalesced **only** for the same `(scope, key)`, and
   only for a secret: a second `GET` or `REQUEST` for that pair joins the
   request already pending or decrypting. A capability is never coalesced: a
@@ -425,17 +455,16 @@ request → pending → decrypting → granted ──(session end | lock | its o
 - Grants live in broker memory. A fresh OpenCode plugin instance issues a new
   token when it opens a saved session. The omp extension issues a new token
   and registration when it opens a saved session or changes the owner's ID.
-- Retirement aborts in-flight requests, unlinks the token file, then sends
-  `UNREGISTER` for the anchor's exact name. Owner shutdown uses one
-  one-second deadline for the handshake and command.
-- `/restart` replaces the omp image in the same PID, leaving the registered
-  holder alive. If shutdown gets no reply within one second and the broker
-  never applies `UNREGISTER`, processes in that tree that read the old token
-  before unlink can still use it until the daemon restarts, subject to grant
-  expiry or revocation. Version 3.8.14 displaced the old registration when
-  the new image registered under the same name. That also let a late
-  `UNREGISTER` remove the replacement. Per-anchor names prevent a late
-  command from reaching the replacement and end same-name displacement.
+- The client aborts in-flight requests, unlinks the token file and sends
+  `UNREGISTER` for the anchor name. Owner shutdown gives the handshake and
+  command one second. The daemon uses one retirement transaction for
+  unregister, displacement and confirmed reap. It removes grants, pending
+  approvals and receipts for the registration and preserves learned agent
+  terminals and unrelated scopes.
+- `/restart` replaces the omp image in the same PID. If the daemon never
+  applies `UNREGISTER`, processes in that tree holding the old token can
+  still use it, subject to grant expiry or revocation. Per-anchor names keep
+  legacy commands accepted after a restart from reaching the new anchor.
 - Protocol version 5 is planned to bind each registration to a live
   connection. Exec or process death closes that connection and ends its
   registration. A late command can affect only the old connection, and
@@ -468,9 +497,24 @@ never logged. Each receipt is bound to its capability: a receipt for one
 capability cannot redeem as another, and a mismatched redemption leaves it
 available for its intended capability.
 
-`secrets lock` clears outstanding receipts along with grants, so a receipt
-minted before a lock cannot be redeemed afterward. AUTHORIZE is atomic with
-respect to LOCK: if the lock races the ceremony, no receipt survives it.
+`secrets lock` clears outstanding receipts, grants and redeemed capabilities.
+Retiring a session also removes its outstanding receipts. If that session
+exported a redeemed capability in the current wire authority epoch, the
+broker advances the epoch once for the retirement transaction. A dedicated
+publisher delivers epoch changes to subscribers independently of terminal
+checks and session reaping. An advance invalidates all redeemed capabilities
+in that epoch while other sessions' outstanding receipts and approvals remain
+usable. The export stays recorded after the capability expires in the broker,
+since a consumer can start its local expiry later.
+
+The broker revalidates a successful `GET`, `REQUEST`, `AUTHORIZE` or `REDEEM`
+while holding the state lock through one nonblocking socket send and its
+audit entry. `HELLO` reads and sends the current authority epoch under the
+same lock. Bytes the kernel accepted before revocation can still arrive.
+A partial `GET` reply records `write_failed` and the number of plaintext
+bytes the kernel accepted, excluding the response header.
+Forward uses the epoch at its final live check and on subscriber events to
+close revoked grants.
 
 The capability protocol is line-oriented and tab-delimited:
 
@@ -480,7 +524,7 @@ AUTHORIZE\tcap=<name>\ttty=<path>\n
 AUTHORIZE\tcap=<name>\n
     → OK\tstatus=authorized receipt=<64-hex>\n
 REDEEM\treceipt=<64-hex>\tcap=<name>\n
-    → OK\tstatus=redeemed cap=<name>\n
+    → OK\tstatus=redeemed cap=<name> instance=<id> epoch=<n> ttl=<seconds>\n
 ```
 
 The token and terminal forms are scopes. The scope-less form makes the broker
@@ -512,16 +556,47 @@ client stops waiting first.
    decrypt then demands its own physical touch. The declaration is trusted,
    not probed: a false `always` on cached hardware reopens the
    one-touch-two-grants window for queued requests. A retryable failure moves
-   to the back of the queue and starts the cooldown; that request's next
-   attempt waits at least 1 second even when the cooldown is shorter. Per-scope
-   pending-request limits with backoff after deny or timeout prevent one
-   hostile or broken session from flooding the queue and locking out
-   legitimate grants; `secrets deny` and `secrets lock` are always serviced
-   immediately, ahead of the queue.
-5. Devbox: approval requires the YubiKey tunnel. An unreachable key is retried
-   until the request time to live ends, then returns `YUBIKEY_UNREACHABLE`.
-6. Repeat access within a granted session: instant, silent, no hardware
-   interaction.
+   to the back of the queue. Each retry waits the longer of the configured
+   cooldown and one second. The hardware cooldown starts only when a child
+   finishes cleanup. Per-scope pending-request limits with backoff after deny
+   or timeout prevent one hostile or broken session from flooding the queue
+   and locking out legitimate grants. The broker services `secrets deny`
+   and `secrets lock` immediately, ahead of the queue.
+5. Devbox approval requires the YubiKey tunnel. After a failed probe the
+   broker checks that the terminal still exists before requeueing. If the
+   bridge socket is absent, the retry runs no probe and starts no cooldown.
+   At preflight, a closed terminal, whose held node is unlinked, denies the
+   request. A check that misses its budget or finds no free lookup worker
+   returns `YUBIKEY_UNREACHABLE`. Delivery refuses cached authority in both
+   cases.
+   A terminal-scoped sops transport failure returns `YUBIKEY_UNREACHABLE`
+   immediately. Registered and Oh My Pi process scopes can retry within
+   the original deadline.
+6. Every terminal `GET` and `REQUEST` success requires a bounded liveness
+   sample before delivery. Concurrent replies for the same scope, the
+   submitted path and its terminal instance, share an in-flight lookup.
+   Equivalent spellings share a reservation, but use only observations for
+   their exact scope. The final send checks the sample deadline, grant
+   identity, grant lifetime, and lock generation.
+   Independently, the sweep offers work about every 100 ms and admits at most
+   four lexical keys at a time. A first-in, first-out queue keeps waiting keys
+   in order as grants change. New and reappearing keys join the tail. A full
+   pool leaves the next eligible key at the head and the dispatcher still
+   observes shutdown. A key that stays eligible with `P` keys ahead of it
+   waits through at most `P` other admissions before it gets a turn. Equivalent
+   lexical spellings share one reservation. The worker samples each scope
+   separately. If a lookup confirms within its budget that the terminal
+   closed, the lookup retires every grant ID it captured for that scope, even
+   if publication waits for the state lock. Delivery and retry preflight
+   publish the retirement before returning a confirmed disappearance to
+   waiters. Later replacements survive. A lookup that misses its budget leaves
+   the grant table as it was; a held node whose `fstat` fails counts as closed.
+7. A terminal can close after a valid sample and before launch or send; that
+   race remains. A later terminal at the same path is a different scope, so
+   reuse of a path between samples cannot reach a closed terminal's grants. A
+   100 ms sweep gives the broker a chance to observe a close when a worker is
+   free. Lookup capacity is finite, and a lookup keeps its reservation until
+   its system call returns.
 
 Future (config-flip, no architecture change): explicit `secrets approve
 <id>` mode — approval runs in the human's TTY, which is what pinentry
@@ -577,10 +652,14 @@ written escaped and cut at 256 bytes (as the audit line writes it), and no
 reply carries one. When the second table would not fit in one 4096-byte
 reply, secretsd drops rows from its end and writes a last `more` row with the
 count dropped, or leaves the table out when not even its header and that row
-fit. The answer is `no active grants` only when none of the four kinds is
-live; a restart of secretsd then ends no grant, request, receipt or capability
-grant. It still drops the session registrations, which the answer does not
-list. Two limits:
+fit. The broker renders both tables under the state lock and writes the
+snapshot outside the lock. It resumes short writes within one two-second
+deadline for the header and body. Raw clients can read the complete first
+table even when it exceeds 4096 bytes. The Rust client caps replies at
+4096 bytes. The answer is `no active grants` only when none of the four kinds
+is live. A restart of secretsd then ends no grant, request, receipt or
+capability grant. It still drops the session registrations, which the answer
+does not list. Two limits:
 
 - A daemon older than this listing, one whose answer starts with
   `KEY\tSCOPE\tAGE`, lists only secret grants, with their age in place of their

@@ -175,6 +175,9 @@ impl Harness {
             payload.resize(len, 0);
             reader.read_exact(&mut payload).unwrap();
         }
+        // In-process audit capture completes before the short connection closes.
+        reader.get_ref().set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        assert_eq!(reader.read(&mut [0]).unwrap(), 0);
         (header, payload)
     }
 

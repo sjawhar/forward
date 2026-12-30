@@ -10,7 +10,7 @@ fn omp_scope_grant_table_keeps_omp_for_tokens_and_revokes_a_vanished_process() {
         start: 0,
     };
     table.insert(
-        Scope::Session(token(0xaa)),
+        Scope::Session(RegistrationId(1)),
         name("SESSION"),
         secret("v"),
         now,
@@ -26,7 +26,7 @@ fn omp_scope_grant_table_keeps_omp_for_tokens_and_revokes_a_vanished_process() {
         Duration::from_hours(12),
     );
 
-    table.revoke_tokens(&[token(0xaa)]);
+    table.revoke_registrations(&[RegistrationId(1)]);
     assert!(table.lookup(&omp_scope, &name("OMP"), now).is_some());
     assert_eq!(
         listed(&table, now),

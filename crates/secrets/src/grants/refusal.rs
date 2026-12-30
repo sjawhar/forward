@@ -13,6 +13,10 @@ use crate::proto::ErrCode;
 pub enum Refusal {
     /// The presented token is already bound to a different session.
     TokenBoundElsewhere,
+    /// The target registration was created after the connection was accepted.
+    NewerRegistration,
+    /// Every registration identity has been allocated.
+    Capacity,
     /// The caller was not shown to be the process that registered this
     /// session or one of its descendants, and the holder was not shown to be
     /// gone, so the caller may neither displace nor remove the registration.
@@ -34,6 +38,8 @@ impl Refusal {
     pub const fn code(self) -> ErrCode {
         match self {
             Self::TokenBoundElsewhere => ErrCode::BadRequest,
+            Self::NewerRegistration => ErrCode::Denied,
+            Self::Capacity => ErrCode::Internal,
             Self::ForeignClaim { .. } => ErrCode::ForeignCaller,
         }
     }
@@ -48,6 +54,8 @@ impl Refusal {
             Self::TokenBoundElsewhere => {
                 "token is already bound to another session; give this session a token of its own"
             }
+            Self::NewerRegistration => "registration changed after the connection was accepted",
+            Self::Capacity => "registration identity space exhausted",
             Self::ForeignClaim { .. } => {
                 "the caller was not shown to be this session's registered process or one of its descendants; use a session identifier of your own, or send this from that process or one of its descendants"
             }

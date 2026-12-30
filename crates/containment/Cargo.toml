@@ -12,7 +12,7 @@ path = "src/lib.rs"
 [dependencies]
 # `SO_PEERPIDFD`, which pins the peer process, is surfaced by nix 0.31 as a
 # typed sockopt returning an `OwnedFd`, so the resolver needs no unsafe block.
-nix = { workspace = true, features = ["socket"] }
+nix = { workspace = true, features = ["socket", "poll"] }
 
 [lints]
 workspace = true

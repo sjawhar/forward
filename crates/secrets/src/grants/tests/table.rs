@@ -6,8 +6,8 @@ use super::*;
 fn grants_are_isolated_between_sessions() {
     let mut table = GrantTable::default();
     let now = Instant::now();
-    let scope_a = Scope::Session(token(0xaa));
-    let scope_b = Scope::Session(token(0xbb));
+    let scope_a = Scope::Session(RegistrationId(1));
+    let scope_b = Scope::Session(RegistrationId(2));
     table.insert(
         scope_a.clone(),
         name("K"),
@@ -82,14 +82,14 @@ fn revoking_tokens_drops_their_grants() {
     let mut table = GrantTable::default();
     let now = Instant::now();
     table.insert(
-        Scope::Session(token(0xaa)),
+        Scope::Session(RegistrationId(1)),
         name("K"),
         secret("v"),
         now,
         origin("test"),
         Duration::from_hours(12),
     );
-    table.revoke_tokens(&[token(0xaa)]);
+    table.revoke_registrations(&[RegistrationId(1)]);
     assert!(table.is_empty());
 }
 
@@ -99,7 +99,7 @@ fn backstop_expires_old_grants_only() {
     let now = Instant::now();
     let old = now.checked_sub(Duration::from_hours(13)).unwrap();
     table.insert(
-        Scope::Session(token(0xaa)),
+        Scope::Session(RegistrationId(1)),
         name("OLD"),
         secret("v"),
         old,
@@ -107,7 +107,7 @@ fn backstop_expires_old_grants_only() {
         Duration::from_hours(12),
     );
     table.insert(
-        Scope::Session(token(0xbb)),
+        Scope::Session(RegistrationId(2)),
         name("NEW"),
         secret("v"),
         now,
@@ -119,12 +119,12 @@ fn backstop_expires_old_grants_only() {
     assert_eq!(removed, 1);
     assert!(
         table
-            .lookup(&Scope::Session(token(0xbb)), &name("NEW"), now)
+            .lookup(&Scope::Session(RegistrationId(2)), &name("NEW"), now)
             .is_some()
     );
     assert!(
         table
-            .lookup(&Scope::Session(token(0xaa)), &name("OLD"), now)
+            .lookup(&Scope::Session(RegistrationId(1)), &name("OLD"), now)
             .is_none()
     );
 }
@@ -134,7 +134,7 @@ fn lock_revokes_everything() {
     let mut table = GrantTable::default();
     let now = Instant::now();
     table.insert(
-        Scope::Session(token(0xaa)),
+        Scope::Session(RegistrationId(1)),
         name("K"),
         secret("v"),
         now,
@@ -150,7 +150,7 @@ fn live_view_never_includes_secret_values() {
     let mut table = GrantTable::default();
     let now = Instant::now();
     table.insert(
-        Scope::Session(token(0xaa)),
+        Scope::Session(RegistrationId(1)),
         name("K"),
         secret("super-secret"),
         now,
@@ -169,7 +169,7 @@ fn a_shorter_ttl_expires_before_a_longer_one_inserted_at_the_same_time() {
     let mut table = GrantTable::default();
     let now = Instant::now();
     table.insert(
-        Scope::Session(token(0xaa)),
+        Scope::Session(RegistrationId(1)),
         name("SHORT"),
         secret("v"),
         now,
@@ -177,7 +177,7 @@ fn a_shorter_ttl_expires_before_a_longer_one_inserted_at_the_same_time() {
         Duration::from_secs(30),
     );
     table.insert(
-        Scope::Session(token(0xbb)),
+        Scope::Session(RegistrationId(2)),
         name("LONG"),
         secret("v"),
         now,
@@ -193,12 +193,12 @@ fn a_shorter_ttl_expires_before_a_longer_one_inserted_at_the_same_time() {
     assert_eq!(removed, 1);
     assert!(
         table
-            .lookup(&Scope::Session(token(0xaa)), &name("SHORT"), later)
+            .lookup(&Scope::Session(RegistrationId(1)), &name("SHORT"), later)
             .is_none()
     );
     assert!(
         table
-            .lookup(&Scope::Session(token(0xbb)), &name("LONG"), later)
+            .lookup(&Scope::Session(RegistrationId(2)), &name("LONG"), later)
             .is_some()
     );
 }
@@ -207,7 +207,7 @@ fn a_shorter_ttl_expires_before_a_longer_one_inserted_at_the_same_time() {
 fn remaining_secs_reports_the_live_grants_own_backstop() {
     let mut table = GrantTable::default();
     let now = Instant::now();
-    let scope = Scope::Session(token(0xaa));
+    let scope = Scope::Session(RegistrationId(1));
     table.insert(
         scope.clone(),
         name("K"),
@@ -227,7 +227,7 @@ fn remaining_secs_reports_the_live_grants_own_backstop() {
 fn remaining_secs_is_none_for_a_missing_or_expired_grant() {
     let mut table = GrantTable::default();
     let now = Instant::now();
-    let scope = Scope::Session(token(0xaa));
+    let scope = Scope::Session(RegistrationId(1));
     assert_eq!(table.remaining_secs(&scope, &name("K"), now), None);
 
     table.insert(

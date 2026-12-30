@@ -126,8 +126,19 @@ fn retry_lock_keeps_a_never_attempted_token_request() {
         &harness,
         format!("GET\tkey=SECOND_KEY\ttoken={}", token(TOKEN_B)),
     );
-    for _ in 0..10 {
-        thread::yield_now();
+    let started = Instant::now();
+    loop {
+        let (header, payload) = harness.send("GRANTS");
+        assert!(header.starts_with("OK\tlen="), "{header}");
+        let listing = std::str::from_utf8(&payload).unwrap();
+        if listing.lines().any(|row| {
+            row.starts_with("request\tSECOND_KEY\t") && row.contains("\tpending, id 2\t")
+        }) {
+            assert_eq!(harness.sops_invocations(), 1);
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(2), "second request was not pending: {listing}");
+        thread::sleep(Duration::from_millis(5));
     }
 
     let (locked, _) = harness.send("LOCK");

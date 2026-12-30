@@ -1,16 +1,29 @@
 use std::sync::Arc;
+#[cfg(test)]
+use std::sync::mpsc;
+use std::thread;
 use std::time::{Duration, Instant};
 
-use super::{HEARTBEAT_INTERVAL, Shared, lock_state, publish_current_authority, wait_state};
-use crate::decrypt::Decryptor;
+use super::grant_liveness::LookupPool;
+use super::{Shared, State, lock_state, wait_state};
+use crate::decrypt::{Decryptor, HardwareGroup, Launch};
 use crate::grants::Scope;
 use crate::requests::RequestId;
 use crate::secret::SecretName;
 use crate::store::HumanStore;
 
 mod attempt;
+mod permit;
+mod validation;
 
 use attempt::finish_attempt;
+use validation::{
+    CompletedAttempt, Ticket, Validators, discard_reservation, finish_or_defer, start_validators,
+};
+pub(super) use validation::{ValidationSlot, expire_validations};
+
+const VALIDATION_LIMIT: usize = super::CONNECTION_WORKERS;
+const VALIDATION_WORKERS: usize = 2 * VALIDATION_LIMIT;
 
 #[derive(Debug)]
 struct Job {
@@ -20,6 +33,7 @@ struct Job {
     generation: u64,
     attempt: u32,
     lock_epoch: u64,
+    deadline: Instant,
     store: HumanStore,
     decryptor: Decryptor,
     /// Caller-requested grant lifetime, carried from the enqueued request.
@@ -40,163 +54,161 @@ fn effective_grant_ttl(
     })
 }
 
-pub(super) fn worker(shared: &Shared) {
-    let mut last_heartbeat = Instant::now();
-    loop {
-        // Measured as elapsed time rather than a stored future deadline:
-        // adding to an `Instant` can overflow, and this loop runs forever.
-        if last_heartbeat.elapsed() >= HEARTBEAT_INTERVAL {
-            publish_current_authority(shared);
-            last_heartbeat = Instant::now();
+impl Job {
+    const fn ticket(&self) -> Ticket {
+        Ticket {
+            id: self.id,
+            generation: self.generation,
         }
-        let job = {
-            let (mutex, condvar) = &**shared;
-            let mut state = lock_state(mutex);
-            let now = Instant::now();
-            let expired = state.queue.sweep_timeouts(now);
-            for id in expired {
-                state.kill_active(id);
+    }
+
+    fn live_in(&self, state: &State) -> bool {
+        !state.stopping
+            && state.lock_epoch == self.lock_epoch
+            && state.queue.is_decrypting(self.id, self.generation)
+            && Instant::now() < self.deadline
+            && state.origin_live(self.scope.registration())
+    }
+
+    fn track_group(&self, shared: &Shared, group: HardwareGroup) -> bool {
+        let mut state = lock_state(&shared.0);
+        if !self.live_in(&state) {
+            return false;
+        }
+        let previous = state.hardware_group.replace(group);
+        drop(state);
+        drop(previous);
+        true
+    }
+}
+
+fn acquire_job(shared: &Shared) -> Option<Job> {
+    let (mutex, condvar) = &**shared;
+    let mut state = lock_state(mutex);
+    loop {
+        if state.stopping {
+            return None;
+        }
+        let now = Instant::now();
+        state.grants.revoke_expired(now);
+        state.queue.prune(now);
+        state.receipts.sweep(now);
+        state.capability_grants.sweep(now);
+        if let Some(id) = state.queue.next_ready_for(now, |scope| {
+            ValidationSlot::eligible(&state.validation_slots, scope)
+        }) && let Some((scope, key, requested_ttl)) = state.queue.describe(id)
+            && let Some(deadline) = state.queue.deadline_for(id)
+            && let Some(generation) = state.queue.mark_decrypting(id, now)
+        {
+            if let Some(slot) = ValidationSlot::reserve(Ticket { id, generation }, &scope) {
+                state.validation_slots.push(slot);
             }
-            state.grants.revoke_expired(now);
-            state.grants.revoke_vanished_scopes();
-            state.queue.prune(now);
-            state.receipts.sweep(now);
-            state.capability_grants.sweep(now);
-            let failures = std::mem::take(&mut state.failures);
-            state.failures = failures
-                .into_iter()
-                .filter(|(id, _)| state.queue.state_of(*id).is_some())
-                .collect();
-            let Some(id) = state.queue.next_ready(now) else {
-                drop(wait_state(condvar, state, Duration::from_millis(100)));
-                continue;
-            };
-            let Some(generation) = state.queue.mark_decrypting(id, now) else {
-                continue;
-            };
-            let Some(attempt) = state.queue.attempt_number(id) else {
-                state.queue.fail(id, now);
-                condvar.notify_all();
-                continue;
-            };
-            let Some((scope, key, requested_ttl)) = state.queue.describe(id) else {
-                state.queue.fail(id, now);
-                condvar.notify_all();
-                continue;
-            };
-            Job {
+            return Some(Job {
                 id,
                 scope,
                 key,
                 generation,
-                attempt,
+                deadline,
+                attempt: state.queue.attempt_number(id).unwrap_or(1),
                 lock_epoch: state.lock_epoch,
                 store: state.store.clone(),
                 decryptor: state.decryptor.clone(),
                 requested_ttl,
-            }
+            });
+        }
+        state = wait_state(condvar, state, Duration::from_millis(100));
+    }
+}
+
+pub(super) fn start(shared: &Shared) {
+    let validators = start_validators(shared);
+    let hardware = Arc::clone(shared);
+    thread::spawn(move || worker(&hardware, &validators, &LookupPool::start()));
+}
+
+fn worker(shared: &Shared, validators: &Validators, terminal_lookups: &LookupPool) {
+    while let Some(job) = acquire_job(shared) {
+        let start = Instant::now();
+        let preflight = job.preflight(shared, terminal_lookups);
+        let mut launch = Launch {
+            deadline: job.deadline,
+            permitted: &|kind| job.permit(shared, terminal_lookups, preflight?, kind),
+            cancelled: &|| !job.live(shared),
+            track_group: Some(&|group| job.track_group(shared, group)),
+            on_started: &mut |_, _| {},
+            last_cleanup: None,
         };
-        let shared_for_start = Arc::clone(shared);
-        let started = Instant::now();
-        let decrypted =
+        let decrypted = preflight.and_then(|_| {
             job.decryptor
-                .decrypt_opened_with_start(&job.store, &job.key, move |process_group| {
-                    let (mutex, _) = &*shared_for_start;
-                    let mut state = lock_state(mutex);
-                    if state.queue.state_of(job.id)
-                        == Some(crate::requests::RequestState::Decrypting)
-                    {
-                        state.active_decrypt = Some(super::ActiveDecrypt {
-                            id: job.id,
-                            process_group,
-                        });
-                        drop(state);
-                    } else {
-                        let _ = nix::sys::signal::killpg(
-                            nix::unistd::Pid::from_raw(process_group),
-                            nix::sys::signal::Signal::SIGKILL,
-                        );
-                    }
-                });
-        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                .decrypt_attempt(&job.store, &job.key, &mut launch)
+        });
+        let cleanup = launch.last_cleanup;
+        let finished = Instant::now();
         let result = decrypted
             .as_ref()
             .map_or_else(|error| error.label, |_| "ok");
         let request_id = job.id;
         let attempt = job.attempt;
-        let (mutex, condvar) = &**shared;
-        let mut state = lock_state(mutex);
-        state.kill_active(request_id);
-        finish_attempt(&mut state, job, decrypted);
         tracing::info!(
             request_id = ?request_id,
             attempt,
             result = %result,
-            duration_ms,
+            duration_ms = u64::try_from(finished.duration_since(start).as_millis()).unwrap_or(u64::MAX),
             "decrypt attempt"
         );
-        drop(state);
-        condvar.notify_all();
+        finish_hardware(
+            shared,
+            validators,
+            CompletedAttempt {
+                job,
+                decrypted,
+                finished,
+            },
+            cleanup,
+        );
+        #[cfg(test)]
+        crate::decrypt::observation::note(crate::decrypt::observation::Point::AttemptFinished);
     }
+}
+
+fn finish_hardware(
+    shared: &Shared,
+    validators: &Validators,
+    attempt: CompletedAttempt,
+    cleanup: Option<Instant>,
+) {
+    let (mutex, wake) = &**shared;
+    let ticket = attempt.job.ticket();
+    let group = {
+        let mut state = lock_state(mutex);
+        if !state.queue.owns_hardware(ticket.id, ticket.generation) {
+            discard_reservation(&mut state, ticket);
+            return;
+        }
+        state.hardware_group.take()
+    };
+    #[cfg(test)]
+    if group.is_some() {
+        use hardware_tests::post_attempt::{self, Checkpoint};
+        post_attempt::observe(shared, Checkpoint::TrackingClose);
+    }
+    // Shutdown cannot observe idle while this attempt still owns the tracker.
+    drop(group);
+    let mut state = lock_state(mutex);
+    if state
+        .queue
+        .release_hardware(ticket.id, ticket.generation, cleanup)
+        && state.queue.is_decrypting(ticket.id, ticket.generation)
+    {
+        finish_or_defer(&mut state, validators, attempt);
+    } else {
+        discard_reservation(&mut state, ticket);
+    }
+    drop(state);
+    wake.notify_all();
 }
 
 #[cfg(test)]
-mod tests {
-    use std::time::Duration;
-
-    use super::effective_grant_ttl;
-
-    fn max_grant() -> Duration {
-        Duration::from_hours(12)
-    }
-
-    fn max_requested_grant() -> Duration {
-        Duration::from_hours(24)
-    }
-
-    #[test]
-    fn omitted_ttl_keeps_todays_default_backstop() {
-        assert_eq!(
-            effective_grant_ttl(None, max_grant(), max_requested_grant()),
-            max_grant()
-        );
-    }
-
-    #[test]
-    fn a_requested_ttl_under_the_ceiling_is_honored_exactly() {
-        assert_eq!(
-            effective_grant_ttl(Some(3_600), max_grant(), max_requested_grant()),
-            Duration::from_secs(3_600)
-        );
-    }
-
-    #[test]
-    fn a_requested_ttl_at_the_ceiling_is_honored_exactly() {
-        assert_eq!(
-            effective_grant_ttl(
-                Some(max_requested_grant().as_secs()),
-                max_grant(),
-                max_requested_grant()
-            ),
-            max_requested_grant()
-        );
-    }
-
-    #[test]
-    fn a_requested_ttl_over_the_ceiling_is_clamped_to_it() {
-        assert_eq!(
-            effective_grant_ttl(Some(999_999_999), max_grant(), max_requested_grant()),
-            max_requested_grant()
-        );
-    }
-
-    #[test]
-    fn a_requested_ttl_can_undercut_the_default_backstop() {
-        // A shorter --ttl is always honored: the ceiling only ever bounds
-        // from above, never forces a grant to live as long as the default.
-        assert_eq!(
-            effective_grant_ttl(Some(45), max_grant(), max_requested_grant()),
-            Duration::from_secs(45)
-        );
-    }
-}
+mod hardware_tests;
+#[cfg(test)]
+mod tests;

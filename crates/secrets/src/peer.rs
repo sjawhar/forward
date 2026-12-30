@@ -7,8 +7,8 @@
 //!
 //! Note that `containment` deliberately keeps two identity types. This crate
 //! uses the pidfd-pinned one, and the loopback-TCP resolver forward needs
-//! cannot be substituted for it: a pinned pid cannot be recycled between the
-//! kernel's report and the `/proc` walk, and an unpinned one can.
+//! cannot substitute for it. The daemon checks the pinned endpoints after the
+//! numeric ancestry walk, since a pinned process's PID can be recycled.
 
 use std::os::unix::net::UnixStream;
 

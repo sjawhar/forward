@@ -2,12 +2,16 @@
 
 use std::io::ErrorKind;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use crate::config::Sources;
 use crate::decrypt::{Decryptor, PcscReachability, YubikeyProbe};
-use crate::hardening::MemlockPolicy;
 use crate::store::HumanSource;
+
+mod entry;
+
+pub use entry::serve_main;
 
 /// Declared touch policy of the hardware key backing the human tier.
 ///
@@ -183,47 +187,12 @@ impl Config {
 
 /// Serve until the process is stopped.
 pub fn run(config: Config) -> std::io::Result<()> {
+    run_until(config, None)
+}
+
+fn run_until(config: Config, stop: Option<&AtomicBool>) -> std::io::Result<()> {
     config.validate()?;
-    crate::server::serve(config)
-}
-
-/// Start the hardened daemon until the process is stopped.
-pub fn serve_main() -> std::process::ExitCode {
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_ansi(false)
-        .with_target(false)
-        .init();
-
-    if let Err(error) = memlock_policy()
-        .map_err(str::to_owned)
-        .and_then(|policy| crate::hardening::apply(policy).map_err(|error| error.to_string()))
-    {
-        tracing::error!(%error, "refusing to start without process hardening");
-        return std::process::ExitCode::FAILURE;
-    }
-
-    match Config::from_env().and_then(run) {
-        Ok(()) => std::process::ExitCode::SUCCESS,
-        Err(error) => {
-            tracing::error!(%error, "secretsd exited");
-            std::process::ExitCode::FAILURE
-        }
-    }
-}
-
-fn memlock_policy() -> Result<MemlockPolicy, &'static str> {
-    match std::env::var("SECRETSD_MEMLOCK") {
-        Ok(value) => match value.as_str() {
-            "require" => Ok(MemlockPolicy::Require),
-            "optional" => Ok(MemlockPolicy::Optional),
-            _ => Err("SECRETSD_MEMLOCK must be require (default) or optional"),
-        },
-        Err(std::env::VarError::NotPresent) => Ok(MemlockPolicy::Require),
-        Err(std::env::VarError::NotUnicode(_)) => {
-            Err("SECRETSD_MEMLOCK must be require (default) or optional")
-        }
-    }
+    crate::server::serve_until(config, stop)
 }
 
 #[cfg(test)]
