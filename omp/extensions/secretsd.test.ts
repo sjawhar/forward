@@ -2608,9 +2608,12 @@ test("a process that changes identity during any read the stop awaits before its
 /// started at, if not the one its pid names.
 type TableProcess = { parent: number; env: string[]; start?: number };
 /// Environments in a table: a holder of the retired identity `stopOverTable`
-/// stops, and a process of another omp's identity.
+/// stops, a process of another omp's identity, and one that names no token
+/// file and holds no key. An empty environment reads as no bytes, as while
+/// a process execs.
 const tableHolder = ["HUMAN_FIXTURE_KEY=synthetic", "SECRETSD_SESSION_TOKEN_FILE=/fixture/retired"];
 const tableForeign = ["SECRETSD_SESSION_TOKEN_FILE=/fixture/foreign"];
+const tablePlain = ["FIXTURE_PLAIN=present"];
 
 /// Changes `pid`'s entry in `table`, if it has one.
 function change(table: Map<number, TableProcess>, pid: number, to: Partial<TableProcess>) {
@@ -2699,8 +2702,8 @@ test("a process the stop read under one it must not touch keeps running when a p
 		[subreaper, { parent: process.pid, env: tableHolder }],
 		[nested, { parent: subreaper, env: tableForeign }],
 		[holder, { parent: nested, env: tableHolder }],
-		[child, { parent: holder, env: [] }],
-		[plain, { parent: subreaper, env: [] }],
+		[child, { parent: holder, env: tablePlain }],
+		[plain, { parent: subreaper, env: tablePlain }],
 	]);
 	let [underHolder, underSubreaper] = [false, false];
 	const stop = await stopOverTable(table, {
@@ -2731,8 +2734,8 @@ test("a child of a process that changes identity at the stop's last read before 
 	const table = new Map<number, TableProcess>([
 		[holder, { parent: process.pid, env: tableHolder }],
 		[other, { parent: process.pid, env: tableHolder }],
-		[child, { parent: holder, env: [] }],
-		[plain, { parent: other, env: [] }],
+		[child, { parent: holder, env: tablePlain }],
+		[plain, { parent: other, env: tablePlain }],
 	]);
 	let [changed, exited] = [false, false];
 	const stop = await stopOverTable(table, {
@@ -2768,8 +2771,8 @@ test("a child that a process of another omp's identity starts after it changes t
 	const table = new Map<number, TableProcess>([
 		[holder, { parent: process.pid, env: tableHolder }],
 		[changing, { parent: holder, env: tableForeign }],
-		[plain, { parent: holder, env: [] }],
-		[early, { parent: changing, env: [] }],
+		[plain, { parent: holder, env: tablePlain }],
+		[early, { parent: changing, env: tablePlain }],
 	]);
 	let [readForeign, readRetired, changed] = [false, false, false];
 	const stop = await stopOverTable(table, {
@@ -2781,7 +2784,7 @@ test("a child that a process of another omp's identity starts after it changes t
 		onSignal(pid, signal) {
 			if (pid === holder && signal === "SIGTERM") {
 				change(table, changing, { env: tableHolder });
-				table.set(child, { parent: changing, env: [] });
+				table.set(child, { parent: changing, env: tablePlain });
 				changed = true;
 				return;
 			}
@@ -2860,7 +2863,7 @@ test("a process that leaves another omp's tree and changes to the retired identi
 		[holder, { parent: process.pid, env: tableHolder }],
 		[nested, { parent: holder, env: tableForeign }],
 		[changing, { parent: nested, env: tableForeign }],
-		[early, { parent: changing, env: [] }],
+		[early, { parent: changing, env: tablePlain }],
 	]);
 	let [moved, readMoved, readLate] = [false, false, false];
 	const stop = await stopOverTable(table, {
@@ -2873,7 +2876,7 @@ test("a process that leaves another omp's tree and changes to the retired identi
 			if (pid === holder && signal === "SIGTERM") {
 				table.delete(nested);
 				change(table, changing, { parent: holder, env: tableHolder });
-				table.set(late, { parent: changing, env: [] });
+				table.set(late, { parent: changing, env: tablePlain });
 				moved = true;
 				return;
 			}
@@ -2911,7 +2914,7 @@ test("a child that a stopping process starts after it changes back from another 
 			}
 			if (pid === child) {
 				change(table, holder, { env: tableHolder });
-				table.set(late, { parent: holder, env: [] });
+				table.set(late, { parent: holder, env: tablePlain });
 				wentBack = true;
 			}
 			endProcess(table, pid);
@@ -2939,7 +2942,7 @@ test("a child that a process of another omp's identity starts after it execs wit
 		onSignal(pid, signal) {
 			if (pid === holder && signal === "SIGTERM") {
 				change(table, changing, { env: ["HUMAN_FIXTURE_KEY=synthetic"] });
-				table.set(late, { parent: changing, env: [] });
+				table.set(late, { parent: changing, env: tablePlain });
 				execd = true;
 				return;
 			}
@@ -2988,7 +2991,7 @@ test("a read of a pid that names another process by then is not recorded for the
 	const table = new Map<number, TableProcess>([
 		[holder, { parent: process.pid, env: tableHolder }],
 		[other, { parent: process.pid, env: tableHolder }],
-		[child, { parent: holder, env: [] }],
+		[child, { parent: holder, env: tablePlain }],
 	]);
 	let [replaced, checked] = [false, false];
 	const stop = await stopOverTable(table, {
@@ -3009,6 +3012,184 @@ test("a read of a pid that names another process by then is not recorded for the
 	expect(stop.processes).not.toContain(holder);
 	expect(stop.processes).toContain(other);
 	expect(stop.processes).toContain(child);
+});
+
+test("a read with no bytes, as while a process execs, keeps its mark of another omp's identity for the child it started", async () => {
+	// A holder survives SIGTERM. At it, the process of another omp's identity
+	// under it starts a child that holds no key. The next read of that
+	// process's environment returns no bytes, as while it execs again under
+	// that identity, and the read of its start after shows the exec done. At
+	// the next listing of /proc it exits.
+	const [holder, other, child] = [17_011_001, 17_011_002, 17_011_003];
+	const table = new Map<number, TableProcess>([
+		[holder, { parent: process.pid, env: tableHolder }],
+		[other, { parent: holder, env: tableForeign }],
+	]);
+	let [born, empty, done, exited] = [false, false, false, false];
+	const stop = await stopOverTable(table, {
+		beforeRead(pid, file, sync) {
+			if (pid !== other || sync || !born) return;
+			if (file === "environ" && !empty) {
+				change(table, other, { env: [] });
+				empty = true;
+			} else if (file === "stat" && empty && !done) {
+				change(table, other, { env: tableForeign });
+				done = true;
+			}
+		},
+		beforeList() {
+			if (!done || exited) return;
+			endProcess(table, other);
+			exited = true;
+		},
+		onSignal(pid, signal) {
+			if (pid === holder && signal === "SIGTERM") {
+				table.set(child, { parent: other, env: tablePlain });
+				born = true;
+				return;
+			}
+			endProcess(table, pid);
+		},
+	});
+	expect([born, empty, done, exited]).toEqual([true, true, true, true]);
+	expect(stop.processes).not.toContain(child);
+	expect(table.has(child)).toBe(true);
+});
+
+test.each([
+	["another omp's identity, keeps running", false],
+	["the retired identity, stops once read again", true],
+] as const)("a holder whose environment reads no bytes just before its signal, as while it execs under %s", async (_identity, stops) => {
+	// Just before the holder's signal, the read of its environment returns no
+	// bytes, and the read of its start after shows the exec done.
+	const holder = 17_012_001;
+	const table = new Map<number, TableProcess>([[holder, { parent: process.pid, env: tableHolder }]]);
+	let [empty, done] = [false, false];
+	const stop = await stopOverTable(table, {
+		beforeRead(pid, file, sync) {
+			if (pid !== holder || !sync) return;
+			if (file === "environ" && !empty) {
+				change(table, holder, { env: [] });
+				empty = true;
+			} else if (file === "stat" && empty && !done) {
+				change(table, holder, { env: stops ? tableHolder : tableForeign });
+				done = true;
+			}
+		},
+		onSignal(pid) {
+			endProcess(table, pid);
+		},
+	});
+	expect([empty, done]).toEqual([true, true]);
+	expect(stop.processes.includes(holder)).toBe(stops);
+	expect(stop.unresolved).toEqual([]);
+});
+
+test("a child listed under a holder whose pid names another process by then keeps running", async () => {
+	// The holder survives SIGTERM. As the next look lists its children, its
+	// pid names a new process under pid 1 that holds no key, with a child of
+	// its own.
+	const [holder, child] = [17_013_001, 17_013_002];
+	const table = new Map<number, TableProcess>([[holder, { parent: process.pid, env: tableHolder }]]);
+	let [term, replaced, readChild] = [false, false, false];
+	const stop = await stopOverTable(table, {
+		beforeRead(pid, file) {
+			if (pid === holder && file === `task/${holder}/children` && term && !replaced) {
+				table.set(holder, { parent: 1, env: tablePlain, start: holder + 10_000 });
+				table.set(child, { parent: holder, env: tablePlain });
+				replaced = true;
+			}
+			readChild ||= pid === child && file === "stat";
+		},
+		onSignal(pid, signal) {
+			if (pid === holder && signal === "SIGTERM") {
+				term = true;
+				return;
+			}
+			endProcess(table, pid);
+		},
+	});
+	expect([term, replaced, readChild]).toEqual([true, true, true]);
+	expect(stop.processes).not.toContain(child);
+	expect(table.has(child)).toBe(true);
+});
+
+test.each([
+	["exits, stops with it", true],
+	["still runs, keeps running", false],
+] as const)("a child that a process changed out of another omp's identity starts after the process of that identity above it %s", async (_parent, exits) => {
+	// A holder survives SIGTERM. At it, a process of another omp's identity
+	// two levels under it execs under the retired identity with a key. That
+	// process survives SIGTERM too; at it, its parent, of another omp's
+	// identity, exits or not, and it starts a child that holds no key.
+	const [holder, other, changing, early, late] = [17_014_001, 17_014_002, 17_014_003, 17_014_004, 17_014_005];
+	const table = new Map<number, TableProcess>([
+		[holder, { parent: process.pid, env: tableHolder }],
+		[other, { parent: holder, env: tableForeign }],
+		[changing, { parent: other, env: tableForeign }],
+		[early, { parent: changing, env: tablePlain }],
+	]);
+	let [switched, born, readLate] = [false, false, false];
+	const stop = await stopOverTable(table, {
+		beforeRead(pid, file) {
+			readLate ||= born && pid === late && file === "stat" && table.get(changing)?.parent === (exits ? 1 : other);
+		},
+		onSignal(pid, signal) {
+			if (pid === holder && signal === "SIGTERM") {
+				change(table, changing, { env: tableHolder });
+				switched = true;
+				return;
+			}
+			if (pid === changing && signal === "SIGTERM") {
+				if (exits) endProcess(table, other);
+				table.set(late, { parent: changing, env: tablePlain });
+				born = true;
+				return;
+			}
+			endProcess(table, pid);
+		},
+	});
+	expect([switched, born, readLate]).toEqual([true, true, true]);
+	expect(stop.processes).toContain(changing);
+	expect(stop.processes).not.toContain(early);
+	expect(table.has(early)).toBe(true);
+	expect(stop.processes.includes(late)).toBe(exits);
+});
+
+test("a child whose parent's environment reads no bytes in the walk up, as while that parent execs under another omp's identity, keeps running", async () => {
+	// A holder survives SIGTERM; its child holds no key. When the walk up
+	// from the child first reads the holder's environment, the read returns
+	// no bytes, as while the holder execs under another omp's identity, and
+	// the read of its start after shows the exec done.
+	const [holder, child] = [17_015_001, 17_015_002];
+	const table = new Map<number, TableProcess>([
+		[holder, { parent: process.pid, env: tableHolder }],
+		[child, { parent: holder, env: tablePlain }],
+	]);
+	let [term, empty, done] = [false, false, false];
+	const stop = await stopOverTable(table, {
+		beforeRead(pid, file, sync) {
+			if (pid !== holder || sync || !term) return;
+			if (file === "environ" && !empty) {
+				change(table, holder, { env: [] });
+				empty = true;
+			} else if (file === "stat" && empty && !done) {
+				change(table, holder, { env: tableForeign });
+				done = true;
+			}
+		},
+		onSignal(pid, signal) {
+			if (pid === holder && signal === "SIGTERM") {
+				term = true;
+				return;
+			}
+			endProcess(table, pid);
+		},
+	});
+	expect([term, empty, done]).toEqual([true, true, true]);
+	expect(stop.processes).toContain(holder);
+	expect(stop.processes).not.toContain(child);
+	expect(table.has(child)).toBe(true);
 });
 
 test("the first look reads each process the walk down omp's tree or the listing of /proc shows", async () => {

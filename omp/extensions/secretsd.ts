@@ -456,11 +456,12 @@ export type HolderLedger = {
 /// are pids of processes it never signalled because it could not read them
 /// again: read once, under a process it stopped or naming a retired token
 /// file, as it returned (and, read then, neither ended nor naming a token
-/// file not retired), or unreadable just before their signal. `unlisted` is
-/// why the names it used may be incomplete: the latest `secrets list` failed,
-/// or no list named a key and the one session start began failed or did not
-/// finish. `fallback` says no human-tier name was known then, so every
-/// descendant naming a retired token file counted as a holder.
+/// file not retired), or unreadable just before their signal, or read there
+/// with no bytes at each try. `unlisted` is why the names it used may be
+/// incomplete: the latest `secrets list` failed, or no list named a key and
+/// the one session start began failed or did not finish. `fallback` says no
+/// human-tier name was known then, so every descendant naming a retired token
+/// file counted as a holder.
 export type HolderStop = { processes: number[]; survivors: number[]; unresolved: number[]; unlisted?: string; fallback: boolean };
 
 export function newHolderLedger(): HolderLedger {
@@ -549,17 +550,29 @@ async function childrenOf(pid: number): Promise<number[]> {
 /// Rows of every running descendant of `roots`, roots left out. The stop
 /// walks down from the processes it needs instead of reading every process's
 /// `stat`: on a box with 19,000 processes, 14,000 of them kernel threads and
-/// other users' processes, reading every `stat` took 7 s.
-async function descendantRows(roots: number[]): Promise<Map<number, ProcessRow>> {
+/// other users' processes, reading every `stat` took 7 s. A child counts only
+/// if its parent's start, read again after the child's row, is the one read
+/// before: a parent that ended leaves its pid to a later process, whose
+/// children are not its own.
+async function descendantRows(roots: Iterable<ProcessRow>): Promise<Map<number, ProcessRow>> {
 	const found = new Map<number, ProcessRow>();
-	const skip = new Set(roots);
-	for (let parents = new Set(roots); parents.size > 0; ) {
-		const children = new Set((await Promise.all([...parents].map(childrenOf))).flat());
+	let parents = new Map([...roots].map((row) => [row.pid, row]));
+	const skip = new Set(parents.keys());
+	while (parents.size > 0) {
+		const children = new Set((await Promise.all([...parents.keys()].map(childrenOf))).flat());
 		const rows = await Promise.all([...children].filter((pid) => !skip.has(pid) && !found.has(pid)).map(readRow));
 		// A listed pid that has since ended may name a new process elsewhere.
-		const next = rows.filter((row): row is ProcessRow => row !== undefined && parents.has(row.ppid));
+		const listed = rows.filter((row): row is ProcessRow => row !== undefined && parents.has(row.ppid));
+		const kept = new Set<number>();
+		await Promise.all(
+			[...new Set(listed.map((row) => row.ppid))].map(async (pid) => {
+				const parent = parents.get(pid);
+				if (parent && (await same(parent))) kept.add(pid);
+			}),
+		);
+		const next = listed.filter((row) => kept.has(row.ppid));
 		for (const row of next) found.set(row.pid, row);
-		parents = new Set(next.map((row) => row.pid));
+		parents = new Map(next.map((row) => [row.pid, row]));
 	}
 	return found;
 }
@@ -596,8 +609,10 @@ async function glance(pid: number): Promise<string[]> {
 /// `row`'s initial environment, or why there is none. `gone`: the pid ended,
 /// or named another process by the time the read returned. `unreadable`: this
 /// uid may not read it (a process that made itself non-dumpable, or another
-/// user's).
-async function readEnviron(row: ProcessRow): Promise<string[] | "gone" | "unreadable"> {
+/// user's). `empty`: the read returned no bytes, as it does for a moment while
+/// the process execs or exits, and always for an empty environment, so it
+/// shows nothing of the process.
+async function readEnviron(row: ProcessRow): Promise<string[] | "gone" | "unreadable" | "empty"> {
 	let environ: string;
 	try {
 		environ = await procRead(() => readFile(`/proc/${row.pid}/environ`, "utf8"));
@@ -608,16 +623,18 @@ async function readEnviron(row: ProcessRow): Promise<string[] | "gone" | "unread
 	}
 	// The start, read again: a pid reused during the read gave another
 	// process's environment.
-	return (await same(row)) ? environ.split("\0") : "gone";
+	if (!(await same(row))) return "gone";
+	return environ === "" ? "empty" : environ.split("\0");
 }
 
 /// `pid`'s initial environment, read synchronously, so that the stop does
 /// nothing else between this read, the read of the start that checks it,
 /// and what it decides from them. `gone`: the pid ended. `unreadable`: this
-/// uid may not read it.
-function readEnvironNow(pid: number): string[] | "gone" | "unreadable" {
+/// uid may not read it. `empty`: no bytes, as for `readEnviron`.
+function readEnvironNow(pid: number): string[] | "gone" | "unreadable" | "empty" {
 	try {
-		return readFileSync(`/proc/${pid}/environ`, "utf8").split("\0");
+		const environ = readFileSync(`/proc/${pid}/environ`, "utf8");
+		return environ === "" ? "empty" : environ.split("\0");
 	} catch (error) {
 		const why = procError(error);
 		if (!why) throw error;
@@ -720,11 +737,20 @@ export function signalSame(row: ProcessRow, signal: NodeJS.Signals): boolean {
 /// token file, then a retired one or none, keeps what was found under it
 /// before; a child it starts later counts as under one only for the
 /// processes above it. A process the stop ends whose last read named such a
-/// token file is read again before each look judges what runs under it. A
-/// signal that ends a process moves what runs under it to another parent,
-/// and a listing of a process's children can leave one out: "Exiting
-/// children may cause non-exiting children to be omitted from the list"
-/// (proc_tid_children(5)).
+/// token file is read again before each look judges what runs under it, and
+/// the parent of each process it ends is read again after each listing of
+/// its children: when that parent changed, a child the process starts after
+/// that counts by the parent it has then. A record that changes keeps what it
+/// showed before for each process the stop found under one. A signal that
+/// ends a process moves what runs under it to another parent, and a listing
+/// of a process's children can leave one out: "Exiting children may cause
+/// non-exiting children to be omitted from the list" (proc_tid_children(5)).
+///
+/// A read of a process's environment with no bytes, which a process shows
+/// for a moment while it execs or exits, says nothing of it, and changes no
+/// record; the walk up and the read just before a signal read again, as after
+/// a failed read. A process with an empty environment shows no bytes at each
+/// read, so the stop never signals it, and reports it.
 ///
 /// The first look reads each process the listing of `/proc` or the walk down
 /// omp's tree shows: the two run at once, so a process may show in only one.
@@ -761,7 +787,9 @@ export function signalSame(row: ProcessRow, signal: NodeJS.Signals): boolean {
 /// means to keep it.
 ///
 /// It finds descendants through `/proc/<pid>/task/<tid>/children`
-/// (CONFIG_PROC_CHILDREN), and throws on a kernel without it.
+/// (CONFIG_PROC_CHILDREN), and throws on a kernel without it. A child counts
+/// only if its parent's start, read again after the child's, is unchanged: a
+/// parent that ended leaves its pid to a later process.
 export async function stopRetiredHolders(ledger: HolderLedger, retired: ReadonlySet<string> = ledger.retired): Promise<HolderStop> {
 	if (!existsSync(`/proc/${process.pid}/task/${process.pid}/children`)) {
 		throw new Error("this kernel has no /proc/<pid>/task/<tid>/children, which the stop needs to find omp's processes");
@@ -785,7 +813,8 @@ export async function stopRetiredHolders(ledger: HolderLedger, retired: Readonly
 	if (unlisted === undefined && ledger.humanKeys.size === 0) return { processes: [], survivors: [], unresolved: [], fallback };
 	// The first look at the processes comes after the lists, so it sees a
 	// holder that left omp's tree while they ran.
-	const [entries, own, tree] = await Promise.all([procRead(() => readdir("/proc")), readRow(process.pid), descendantRows([process.pid])]);
+	const own = await readRow(process.pid);
+	const [entries, tree] = await Promise.all([procRead(() => readdir("/proc")), descendantRows(own ? [own] : [])]);
 	const uid = process.getuid?.();
 	const keyOf = (row: ProcessRow) => `${row.pid}:${row.start}`;
 	const retiredMarker = (environ: string[]) => {
@@ -826,14 +855,18 @@ export async function stopRetiredHolders(ledger: HolderLedger, retired: Readonly
 	// Whether `key` runs under one the stop must not touch, as the record
 	// shows.
 	const recordedUnder = (key: string) => spared.has(key) || shieldedAbove(key);
-	// Records the parent of each of `rows` that `rows` or `tops` holds. A
-	// process that moved to another parent stays under what it was under.
+	// Records the parent of each of `rows` that `rows` or `tops` holds, or
+	// none. A change to a recorded parent first puts in `spared` each process
+	// the record shows under one the stop must not touch, so only a child that
+	// starts later counts by the new parent.
 	const observe = (rows: ReadonlyMap<number, ProcessRow>, tops: ReadonlyMap<number, ProcessRow>) => {
 		for (const row of rows.values()) {
 			const parent = rows.get(row.ppid) ?? tops.get(row.ppid);
-			if (!parent) continue;
-			if (recordedUnder(keyOf(row))) spared.add(keyOf(row));
-			parentOf.set(keyOf(row), keyOf(parent));
+			const [key, before, after] = [keyOf(row), parentOf.get(keyOf(row)), parent && keyOf(parent)];
+			if (before === after) continue;
+			if (before !== undefined) for (const recorded of parentOf.keys()) if (recordedUnder(recorded)) spared.add(recorded);
+			if (after === undefined) parentOf.delete(key);
+			else parentOf.set(key, after);
 		}
 	};
 	// Records what a read of `row`'s environment, checked to be `row`'s, shows
@@ -876,11 +909,13 @@ export async function stopRetiredHolders(ledger: HolderLedger, retired: Readonly
 			}
 			return;
 		}
-		const marker = markerOf(environ);
+		// No bytes: the process execs or exits, and shows nothing yet.
+		const shown = environ === "empty" ? [] : environ;
+		const marker = markerOf(shown);
 		const named = marker !== undefined && retired.has(marker);
 		if ((marker !== undefined && !named) || (!inTree && !named)) return;
 		scope.set(pid, row);
-		if (holdsKey(environ) || (fallback && inTree && named)) holders.push(row);
+		if (holdsKey(shown) || (fallback && inTree && named)) holders.push(row);
 	};
 	const seen = new Set([...entries.filter((entry) => /^\d+$/.test(entry)).map(Number), ...tree.keys()]);
 	const pids = [...seen].filter((pid) => pid !== process.pid);
@@ -907,8 +942,10 @@ export async function stopRetiredHolders(ledger: HolderLedger, retired: Readonly
 	// each read checks that the process below still has that parent, so a pid
 	// that names another process by then does not count. A process that exits
 	// during the walk moves the one below it to another parent, so the walk
-	// starts again; after `PROC_TRIES` walks the stop cannot tell, and returns
-	// nothing. An ended `row` has none.
+	// starts again, and so does a read with no bytes of a process the record
+	// does not show so, which may exec under such a token file; after
+	// `PROC_TRIES` walks the stop cannot tell, and returns nothing. An ended
+	// `row` has none.
 	const foreignAbove = async (row: ProcessRow): Promise<boolean | undefined> => {
 		if (recordedUnder(keyOf(row))) return true;
 		for (let walks = 0; walks < PROC_TRIES; walks++) {
@@ -923,6 +960,8 @@ export async function stopRetiredHolders(ledger: HolderLedger, retired: Readonly
 					spared.add(keyOf(row));
 					return true;
 				}
+				// No bytes: `above` may exec under such a token file.
+				if (environ === "empty") break;
 				below = above;
 			}
 			if (below.ppid <= 1 || below.ppid === process.pid) return false;
@@ -957,14 +996,28 @@ export async function stopRetiredHolders(ledger: HolderLedger, retired: Readonly
 	// Each top in `foreign` is read again first, and the parents are recorded
 	// after the reads, so a process that changed to the retired identity
 	// before them counts as it is now for a child the listing showed under it.
+	// So does a top whose parent changed, which the stop reads after the
+	// listing: a child it starts after that counts by the parent it has then.
 	const under = async (tops: ReadonlyMap<number, ProcessRow>) => {
 		for (const top of tops.values()) if (foreign.has(keyOf(top))) await environOf(top);
 		const found = new Map<number, ProcessRow>();
-		const rows = await descendantRows([...tops.keys()]);
+		const rows = await descendantRows(tops.values());
 		for (const [pid, row] of rows) {
 			const taken = await sight(row, true);
 			if (taken) found.set(pid, taken);
 		}
+		// Each top whose parent changed, read after the listing, and recorded
+		// before what the listing showed: a child it showed counts by the
+		// parent its top has now.
+		const moved = new Map<number, ProcessRow>();
+		await Promise.all(
+			[...tops.values()].map(async (top) => {
+				const now = await readRow(top.pid);
+				const before = parentOf.get(keyOf(top));
+				if (now?.start === top.start && before !== undefined && !before.startsWith(`${now.ppid}:`)) moved.set(now.pid, now);
+			}),
+		);
+		observe(moved, tops);
 		observe(rows, tops);
 		return found;
 	};
@@ -998,9 +1051,19 @@ export async function stopRetiredHolders(ledger: HolderLedger, retired: Readonly
 						above = await foreignAbove(row);
 						// Its signal may end `row`, which moves what runs under it
 						// to another parent.
-						if (above) observe(await descendantRows([row.pid]), new Map([[row.pid, row]]));
+						if (above) observe(await descendantRows([row]), new Map([[row.pid, row]]));
 					}
 					const environ = readEnvironNow(row.pid);
+					// Whether that read was `row`'s, checked before the signal,
+					// after which the process may be gone.
+					const own = readRowNow(row.pid)?.start === row.start;
+					// No bytes: the process execs or exits, or has an empty
+					// environment. It is read again from the walk, as after a
+					// failed read; one gone by then is not taken.
+					if (environ === "empty") {
+						if (own) throw new Error(`/proc/${row.pid}/environ returned no bytes`);
+						return false;
+					}
 					const marker = Array.isArray(environ) ? markerOf(environ) : undefined;
 					// What it shows itself: a human-tier key; in the fallback, a
 					// retired token file; an unreadable environment, this uid.
@@ -1010,10 +1073,10 @@ export async function stopRetiredHolders(ledger: HolderLedger, retired: Readonly
 					const takes = environ !== "gone" && (marker === undefined || retired.has(marker)) && (shows || (above === undefined ? undefined : !above));
 					if (takes && signalSame(row, signal)) signalled.add(row.pid);
 					// Recorded after the signal, so that the record's work adds
-					// nothing between the read and the signal, once its start shows
-					// the read was `row`'s: a process that changed to another
-					// identity keeps what runs under it from the stop after it ends.
-					if (Array.isArray(environ) && readRowNow(row.pid)?.start === row.start) note(row, environ);
+					// nothing between the read and the signal: a process that
+					// changed to another identity keeps what runs under it from
+					// the stop after it ends.
+					if (Array.isArray(environ) && own) note(row, environ);
 					return takes;
 				});
 			} catch {

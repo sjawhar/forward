@@ -476,7 +476,19 @@ request → pending → decrypting → granted ──(session end | lock | its o
     recorded: it keeps what the stop found under it before, but a child it
     starts after that change counts as under one only for the processes
     above it. A process the stop ends whose last read named such a token
-    file is read again before each look judges what runs under it.
+    file is read again before each look judges what runs under it, and the
+    parent of each process it ends is read again after each listing of its
+    children: when that parent changed, a child the process starts after
+    that counts by the parent it has then. A record that changes keeps what
+    it showed before for each process the stop found under one. A child the
+    walk down lists counts only if its parent's start, read again after the
+    child's, is unchanged, since a parent that ended leaves its pid to a
+    later process.
+  - A read of a process's environment with no bytes, which a process shows
+    for a moment while it execs or exits, says nothing of it and changes no
+    record; the walk up and the read just before a signal read again, as
+    after a failed read. A process with an empty environment shows no bytes
+    at each read, so the stop never signals it, and the notice names it.
   - A read of `/proc` that fails without saying the process is gone or
     cannot be read by this uid (out of file descriptors, for example) is
     tried three times, 100 ms apart. The reads of the environment and
@@ -492,8 +504,9 @@ request → pending → decrypting → granted ──(session end | lock | its o
     stop goes on. If the broker is down, the next request registers the next
     identity.
   - omp starts again only the MCP servers it ran. They start under the next
-    identity, so each needs the next session's own grant. Other stopped
-    processes stay stopped.
+    identity, so each key they read needs a grant of the next session, which
+    servers that read the same key share. Other stopped processes stay
+    stopped.
   - Without `/proc/<pid>/task/<tid>/children` (`CONFIG_PROC_CHILDREN`)
     nothing stops and the extension warns.
   - The stop sees a process only while it is omp's descendant or names a

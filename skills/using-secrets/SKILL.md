@@ -98,9 +98,9 @@ are:
   session switch). Each session has its own grants; a new one starts with none. In omp on
   Linux the switch also tries to stop each process omp started that may hold a human-tier
   key from the previous session (best effort: a process that left omp's tree without its
-  token file is not found). omp starts again only the MCP servers it ran, and each such
-  start needs a fresh touch; any other stopped process stays stopped. `secrets lock` does
-  not stop such processes.
+  token file is not found). omp starts again only the MCP servers it ran; each key they read
+  needs a fresh grant in the new session, which servers that read the same key share. Any
+  other stopped process stays stopped. `secrets lock` does not stop such processes.
 - **`secrets lock` ran.** It wipes every grant on the daemon, for every session, on purpose.
 - **The key's backing file was edited or rotated.** The daemon invalidates a grant the moment
   the ciphertext it decrypted changes; the next request needs a fresh touch.
