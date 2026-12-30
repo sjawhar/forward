@@ -426,18 +426,29 @@ request → pending → decrypting → granted ──(session end | lock | its o
   - Never signalled: a process that names a token file the stop does not
     cover (the current one, a nested omp's, or one a re-key retires while
     the stop runs), and omp's own process group. A process under one stops
-    only for what it shows itself, never as a process under a stopping one.
+    only for what it shows itself, never as a process under a stopping one
+    or as a member of a holder's group.
   - Each holder stops with its descendants. A holder in a process group the
     tree made (an MCP stdio server's) also stops each process of that group
     in the scope, so a wrapper that started it ends too. Processes that hold
     only agent-tier keys stop only that way. Each signal goes to one
     process, never to a group: a group can hold a process the stop cannot
     see.
+  - The first look reads each process that the listing of `/proc` or the
+    walk down omp's tree shows; the two run at once, so a process can show
+    in only one.
   - SIGTERM, then SIGKILL after one second to whatever is left, including
     processes forked meanwhile and new processes that name a retired token
-    file. A process that appears under a stopping one is read twice, one
-    look apart, before the stop takes it. A notice names only the signals
-    the kernel accepted, and each process still running after SIGKILL.
+    file. Such a process is read in two looks, at least 100 ms apart,
+    before the stop takes it, because between fork and exec a child still
+    shows its parent's environment. The second read finds it by pid and
+    start time, also after its parent exited. A notice names only the
+    signals the kernel accepted, each process still running after SIGKILL,
+    and each process the stop read only once before it ended, which it did
+    not signal.
+  - omp starts a stopped MCP server again at once, with the token file in
+    use then. So a stop sends no signal until the broker steps of the
+    latest re-key, which register that identity, are done.
   - Re-keys that overlap share stops: one runs and one waits. Each covers
     the token files retired when it starts; one a later re-key retires waits
     for that re-key's broker steps. A re-key waits for its stop at most 25
