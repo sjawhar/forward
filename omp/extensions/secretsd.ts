@@ -611,11 +611,12 @@ function markerOf(environ: string[]): string | undefined {
 	return environ.find((entry) => entry.startsWith(TOKEN_MARKER))?.slice(TOKEN_MARKER.length);
 }
 
-/// `pid`'s initial environment, or none when it cannot be read. Only a first
-/// look: nothing ties it to a row yet.
-async function glance(pid: number): Promise<string[]> {
+/// `pid`'s initial environment, or none when it cannot be read; `empty` when
+/// the read returned no bytes, as while the process execs or exits. Only a
+/// first look: nothing ties it to a row yet.
+async function glance(pid: number): Promise<string[] | "empty"> {
 	return procRead(() => readFile(`/proc/${pid}/environ`, "utf8")).then(
-		(text) => text.split("\0"),
+		(text): string[] | "empty" => (text === "" ? "empty" : text.split("\0")),
 		(error): string[] => {
 			if (procError(error)) return [];
 			throw error;
@@ -758,22 +759,31 @@ export function signalSame(row: ProcessRow, signal: NodeJS.Signals): boolean {
 /// the parent of each process it ends is read again after each listing of
 /// its children: when that parent changed, a child the process starts after
 /// that counts by the parent it has then, which the stop finds among the
-/// processes that look read, and records before what the listing showed. A
-/// process gone by that read keeps the parent the look read it under. A
-/// record that changes keeps what it showed before for each process the stop
-/// found under one. A signal that ends a process moves what runs under it to
-/// another parent, and a listing of a process's children can leave one out:
+/// processes that look read, or else reads then with its environment and
+/// counts if the process, read again, still runs under it; and records before
+/// what the listing showed. A process gone by that read keeps the parent the
+/// look read it under; one the look did not read counts only if the record
+/// holds it already. A record that changes keeps what it showed before for
+/// each process the stop found under one. A signal that ends a process moves
+/// what runs under it to another parent, and a listing of a process's
+/// children can leave one out:
 /// "Exiting children may cause non-exiting children to be omitted from the
 /// list" (proc_tid_children(5)).
 ///
 /// A read of a process's environment with no bytes, which a process shows
 /// for a moment while it execs or exits, says nothing of it, and changes no
-/// record. The first look reads it up to `PROC_TRIES` times in all,
-/// `HOLDER_POLL_MS` apart; a process read once stays so, for a later look to
-/// read again; the walk up and the read just before a signal read again, as
-/// after a failed read. A process with an empty environment shows no bytes at
-/// each read: the first look finds no key in it, and the stop never signals
-/// it later, and reports it.
+/// record. The first look reads it again, up to `PROC_TRIES` reads in all,
+/// `HOLDER_POLL_MS` apart; one that still shows none holds no key, so the
+/// stop takes it only with a holder's group, and does not report it. A later
+/// look reads a process new in the listing of `/proc` that shows none again
+/// in the next listing, up to `PROC_TRIES` listings. So it does for one whose
+/// first read checked to be its own shows none, unless it runs under a
+/// process the stop ends: the first read of a new process is not checked, so
+/// only a checked read ties a retired token file to it. A process read once
+/// stays so, for a later look to read again; the walk up and the read just
+/// before a signal read again, as after a failed read. A process read once
+/// with an empty environment shows no bytes at each read: the stop never
+/// signals it, and reports it.
 ///
 /// The first look reads each process the listing of `/proc` or the walk down
 /// omp's tree shows: the two run at once, so a process may show in only one.
@@ -919,18 +929,27 @@ export async function stopRetiredHolders(ledger: HolderLedger, retired: Readonly
 	// Processes in scope, and the holders.
 	const scope = new Map<number, ProcessRow>();
 	const holders: ProcessRow[] = [];
-	const sort = async (pid: number) => {
+	// Each process a read of the first look found with no bytes, which a
+	// later round of that look reads again; the last round takes what it reads.
+	const rereads = new Set<number>();
+	const sort = async (pid: number, last: boolean) => {
 		const inTree = tree.has(pid);
+		let row = tree.get(pid);
 		// Outside the tree, one read of the environment settles most processes.
-		const row = tree.get(pid) ?? (retiredMarker(await glance(pid)) ? await readRow(pid) : undefined);
-		if (!row) return;
-		let environ = await environOf(row);
-		// No bytes: the process execs or exits, and shows nothing yet.
-		for (let tries = 1; environ === "empty" && tries < PROC_TRIES; tries++) {
-			await Bun.sleep(HOLDER_POLL_MS);
-			environ = await environOf(row);
+		if (!row) {
+			const glanced = await glance(pid);
+			if (glanced === "empty" && !last) rereads.add(pid);
+			if (glanced === "empty" || !retiredMarker(glanced)) return;
+			row = await readRow(pid);
+			if (!row) return;
 		}
+		const environ = await environOf(row);
 		if (environ === "gone") return;
+		// No bytes: the process execs or exits, and shows nothing yet.
+		if (environ === "empty" && !last) {
+			rereads.add(pid);
+			return;
+		}
 		if (environ === "unreadable") {
 			if (inTree && (await realUid(pid)) === uid && (await same(row))) {
 				scope.set(pid, row);
@@ -947,8 +966,16 @@ export async function stopRetiredHolders(ledger: HolderLedger, retired: Readonly
 		if (holdsKey(shown) || (fallback && inTree && named)) holders.push(row);
 	};
 	const seen = new Set([...entries.filter((entry) => /^\d+$/.test(entry)).map(Number), ...tree.keys()]);
-	const pids = [...seen].filter((pid) => pid !== process.pid);
-	for (let index = 0; index < pids.length; index += SCAN_BATCH) await Promise.all(pids.slice(index, index + SCAN_BATCH).map(sort));
+	// Up to `PROC_TRIES` rounds, `HOLDER_POLL_MS` apart.
+	let pids = [...seen].filter((pid) => pid !== process.pid);
+	for (let round = 1; pids.length > 0; round++) {
+		if (round > 1) await Bun.sleep(HOLDER_POLL_MS);
+		for (let index = 0; index < pids.length; index += SCAN_BATCH) {
+			await Promise.all(pids.slice(index, index + SCAN_BATCH).map((pid) => sort(pid, round >= PROC_TRIES)));
+		}
+		pids = [...rereads];
+		rereads.clear();
+	}
 
 	const groupOf = (row: ProcessRow) => `${row.pgid}:${row.sid}`;
 	const made = new Set(
@@ -963,6 +990,11 @@ export async function stopRetiredHolders(ledger: HolderLedger, retired: Readonly
 	// Each process read once after the first look, by `${pid}:${start}`: the
 	// look that read it, and whether it ran under a process the stop ends.
 	const pending = new Map<string, { row: ProcessRow; look: number; under: boolean }>();
+	// Each pid new in a listing of /proc whose read returned no bytes, by how
+	// many listings read it so: the next listing reads it again, up to
+	// `PROC_TRIES` listings, unless the pid has left the listing or another
+	// read, as of what runs under a stopping process, has taken it first.
+	const blank = new Map<number, number>();
 	let looks = 0;
 	// Whether `row` runs under a process naming a token file not retired: as
 	// the stop recorded it, or as the walk up finds it now. What `row` names
@@ -1005,14 +1037,18 @@ export async function stopRetiredHolders(ledger: HolderLedger, retired: Readonly
 	// human-tier key (its first read then named one). One naming a token file
 	// not retired is never taken, and that read is not one of the two. A read
 	// with no bytes is not one of them either: the process waits for a later
-	// look, as one read once.
+	// look, as one read once, if it ran under a process the stop ends or an
+	// earlier read named a retired token file. Otherwise only the glance named
+	// one, which nothing ties to this process, so the next listing reads it
+	// again as new.
 	const sight = async (row: ProcessRow, under: boolean): Promise<ProcessRow | undefined> => {
 		const key = keyOf(row);
 		const first = pending.get(key);
 		seen.add(row.pid);
 		const environ = await environOf(row);
 		if (environ === "empty") {
-			pending.set(key, first ?? { row, look: looks, under });
+			if (first || under) pending.set(key, first ?? { row, look: looks, under });
+			else seen.delete(row.pid);
 			return undefined;
 		}
 		pending.delete(key);
@@ -1043,18 +1079,30 @@ export async function stopRetiredHolders(ledger: HolderLedger, retired: Readonly
 		}
 		// Each top's parent, read after the listing; a top gone by then keeps
 		// the one read before. A top whose parent changed is recorded under
-		// it, found among the processes this look read, before what the
-		// listing showed: a child it showed counts by the parent its top has
-		// now.
+		// it before what the listing showed, so a child it showed counts by
+		// the parent its top has now. A parent this look did not read is read
+		// with its environment, and counts if the top, read again, still runs
+		// under it; for a gone top, if the record already holds it.
 		const moved = new Map<number, ProcessRow>();
+		const parents = new Map([...rows, ...tops]);
 		await Promise.all(
 			[...tops.values()].map(async (top) => {
 				const now = await readRow(top.pid);
 				const latest = now?.start === top.start ? now : top;
-				if (!parentOf.get(keyOf(top))?.startsWith(`${latest.ppid}:`)) moved.set(latest.pid, latest);
+				if (parentOf.get(keyOf(top))?.startsWith(`${latest.ppid}:`)) return;
+				moved.set(latest.pid, latest);
+				if (parents.has(latest.ppid) || latest.ppid <= 1 || latest.ppid === process.pid) return;
+				const parent = await readRow(latest.ppid);
+				if (!parent) return;
+				if (latest === now) {
+					await environOf(parent);
+					const again = await readRow(top.pid);
+					if (again?.start !== top.start || again.ppid !== parent.pid) return;
+				} else if (!shields(keyOf(parent)) && !parentOf.has(keyOf(parent))) return;
+				parents.set(parent.pid, parent);
 			}),
 		);
-		observe(moved, new Map([...rows, ...tops]));
+		observe(moved, parents);
 		observe(rows, tops);
 		return found;
 	};
@@ -1147,12 +1195,25 @@ export async function stopRetiredHolders(ledger: HolderLedger, retired: Readonly
 			added.push(row);
 		};
 		for (const row of (await under(next)).values()) adopt(row);
-		const fresh = (await procRead(() => readdir("/proc"))).filter((entry) => /^\d+$/.test(entry)).map(Number).filter((pid) => !seen.has(pid));
+		const listed = new Set((await procRead(() => readdir("/proc"))).filter((entry) => /^\d+$/.test(entry)).map(Number));
+		for (const pid of blank.keys()) if (!listed.has(pid) || seen.has(pid)) blank.delete(pid);
+		const fresh = [...listed].filter((pid) => !seen.has(pid));
 		for (const pid of fresh) seen.add(pid);
 		await Promise.all(
 			fresh.map(async (pid) => {
-				const row = retiredMarker(await glance(pid)) ? await readRow(pid) : undefined;
-				if (row) adopt(await sight(row, false));
+				const glanced = await glance(pid);
+				if (glanced === "empty") seen.delete(pid);
+				else if (retiredMarker(glanced)) {
+					const row = await readRow(pid);
+					if (row) adopt(await sight(row, false));
+				}
+				// A read with no bytes, here or in `sight`, left the pid out of `seen`.
+				const reads = seen.has(pid) ? 0 : (blank.get(pid) ?? 0) + 1;
+				if (reads > 0 && reads < PROC_TRIES) blank.set(pid, reads);
+				else {
+					blank.delete(pid);
+					seen.add(pid);
+				}
 			}),
 		);
 		// A process read once and not met again: its parent may have exited.
@@ -1167,9 +1228,9 @@ export async function stopRetiredHolders(ledger: HolderLedger, retired: Readonly
 			await Bun.sleep(HOLDER_POLL_MS);
 			await send(await look(), signal);
 			if (Date.now() >= deadline) {
-				if (pending.size === 0 || extra) return;
+				if ((pending.size === 0 && blank.size === 0) || extra) return;
 				extra = true;
-			} else if (live.size === 0 && pending.size === 0) return;
+			} else if (live.size === 0 && pending.size === 0 && blank.size === 0) return;
 		}
 	};
 	if (tracked.size > 0) {

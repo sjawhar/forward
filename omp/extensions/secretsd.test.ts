@@ -3389,6 +3389,277 @@ test.each([
 	expect(stop.processes).toContain(holder);
 });
 
+test.each([
+	["a later process at its pid holds a key without a token file, keeps running", "reused", false],
+	["the process execs with a key and no token file, keeps running", "same", false],
+	["the process execs back under the retired identity, stops", "back", true],
+] as const)("a process new in the listing of /proc whose first read checked to be its own returns no bytes counts by what a later checked read names: %s", async (_case, how, stops) => {
+	// At the holder's signal it exits, and a process of the retired identity
+	// with a key starts under pid 1, which only the listing of /proc shows.
+	// When the stop reads its start after the glance, the process at its pid
+	// has no bytes in its environment: a later process, in the first case,
+	// or the same one, as while it execs. Once the read of its environment
+	// that start checks returns no bytes, it shows a key without a token
+	// file, or the retired identity again in the last case.
+	const [holder, late] = [17_021_001, 17_021_002];
+	const table = new Map<number, TableProcess>([[holder, { parent: process.pid, env: tableHolder }]]);
+	let [reads, replaced, checked, shown] = [0, false, false, false];
+	const stop = await stopOverTable(table, {
+		beforeRead(pid, file, sync) {
+			if (pid !== late || sync) return;
+			if (file === "environ") checked ||= ++reads === 2;
+			else if (file === "stat" && reads === 1 && !replaced) {
+				change(table, late, { env: [], start: how === "reused" ? late + 1 : late });
+				replaced = true;
+			} else if (file === "stat" && checked && !shown) {
+				change(table, late, { env: how === "back" ? tableHolder : ["HUMAN_FIXTURE_KEY=other"] });
+				shown = true;
+			}
+		},
+		onSignal(pid) {
+			endProcess(table, pid);
+			if (pid === holder) table.set(late, { parent: 1, env: tableHolder });
+		},
+	});
+	expect([replaced, checked, shown]).toEqual([true, true, true]);
+	expect(stop.processes.includes(late)).toBe(stops);
+	expect(table.has(late)).toBe(!stops);
+	expect(stop.unresolved).toEqual([]);
+});
+
+test.each([
+	["the first look", "execs under the retired identity, stops", "first", "back"],
+	["the first look", "execs under the retired identity 50 ms later, stops", "first", "slow"],
+	["the first look", "stays empty, keeps running unnamed", "first", "empty"],
+	["a later look", "execs under the retired identity, stops", "later", "back"],
+	["a later look", "stays empty, keeps running unnamed", "later", "empty"],
+	["a later look", "exits, is not waited for", "later", "exits"],
+] as const)("a process outside omp's tree whose first read in %s returns no bytes, as while it execs, is read up to three times: one that %s", async (_look, _case, when, then) => {
+	// A process of the retired identity with a key runs under pid 1, from
+	// the start or once the holder's signal ends the holder. The first read
+	// of its environment, before the stop reads its start, returns no bytes.
+	// Just after, or 50 ms after, the exec is done or the process exits.
+	const [holder, late] = [17_022_001, 17_022_002];
+	const table = new Map<number, TableProcess>([[holder, { parent: process.pid, env: tableHolder }]]);
+	if (when === "first") table.set(late, { parent: 1, env: tableHolder });
+	let [reads, lists, done] = [0, 0, false];
+	const stop = await stopOverTable(table, {
+		beforeList() {
+			lists++;
+		},
+		beforeRead(pid, file, sync) {
+			if (pid !== late || sync || file !== "environ" || ++reads !== 1) return;
+			change(table, late, { env: [] });
+			const after = () => {
+				if (then === "exits") endProcess(table, late);
+				else change(table, late, { env: tableHolder });
+				done = true;
+			};
+			if (then === "slow") setTimeout(after, 50);
+			else if (then !== "empty") queueMicrotask(after);
+		},
+		onSignal(pid) {
+			endProcess(table, pid);
+			if (pid === holder && when === "later") table.set(late, { parent: 1, env: tableHolder });
+		},
+	});
+	const stops = then === "back" || then === "slow";
+	expect(done).toBe(then !== "empty");
+	expect(stop.processes.includes(late)).toBe(stops);
+	expect(table.has(late)).toBe(!stops && then !== "exits");
+	expect(stop.unresolved).toEqual([]);
+	// Three reads, each of which returns no bytes, and no more.
+	if (then === "empty") expect(reads).toBe(3);
+	// The first look's listing, the one that reads the process, and the one
+	// that shows it gone, which ends the stop.
+	if (then === "exits") expect(lists).toBe(3);
+});
+
+test.each([
+	["keeps running while the subreaper runs", "stays"],
+	["keeps running once the subreaper exits at the next listing of /proc", "exits"],
+	["keeps running once the subreaper exits at the next listing of /proc, also when the process exits as the stop first reads the child", "both"],
+	["keeps running once the subreaper exits at the next listing of /proc, also when it runs outside omp's tree, where no earlier read reaches it", "outside"],
+	["stops when the subreaper exits before the child starts", "before"],
+	["stops when the subreaper exits, and a process of another omp's identity takes its pid, as the stop reads the process's new parent", "reused"],
+	["stops when the process exits as the stop first reads the child, and the subreaper exits, and a process of another omp's identity takes its pid, as the stop reads the process's last parent", "both reused"],
+] as const)("a child that a stopping process starts after a subreaper of another omp's identity above a holder adopts it %s", async (_case, when) => {
+	// Under omp, a subreaper of another omp's identity; under it, a holder
+	// that survives SIGTERM; under that, a process of the other identity
+	// and its child. In the fourth case the subreaper runs under pid 1, and
+	// another process of its identity runs between it and the holder. At
+	// the holder's signal, the child execs under the retired identity with
+	// a key. It survives SIGTERM too; at it, its parent exits, the
+	// subreaper adopts it, and it starts a child that holds no key. In the
+	// third and last cases it exits when the stop first reads that child's
+	// environment, and the subreaper adopts the child. The subreaper exits
+	// at the first listing of /proc after that read, before the child
+	// starts, or, in the last two cases, at the stop's first read of its
+	// start after that read, when a new process of the other identity
+	// takes its pid: under pid 1, or under the holder.
+	const [reaper, holder, middle, changing, late, between] = [17_023_001, 17_023_002, 17_023_003, 17_023_004, 17_023_005, 17_023_006];
+	const outside = when === "outside";
+	const table = new Map<number, TableProcess>([
+		[reaper, { parent: outside ? 1 : process.pid, env: tableForeign }],
+		[holder, { parent: outside ? between : reaper, env: tableHolder }],
+		[middle, { parent: holder, env: tableForeign }],
+		[changing, { parent: middle, env: tableForeign }],
+	]);
+	if (outside) table.set(between, { parent: reaper, env: tableForeign });
+	const atList = when === "exits" || when === "both" || outside;
+	const reused = when === "reused" || when === "both reused";
+	const adopts = when === "both" || when === "both reused";
+	let [switched, born, readLate, exited] = [false, false, false, false];
+	const stop = await stopOverTable(table, {
+		beforeRead(pid, file, sync) {
+			if (!born || sync) return;
+			if (pid === late && file === "environ" && !readLate) {
+				readLate = true;
+				if (!adopts) return;
+				table.delete(changing);
+				change(table, late, { parent: reaper });
+			} else if (reused && readLate && !exited && pid === reaper && file === "stat") {
+				endProcess(table, reaper);
+				table.set(reaper, { parent: when === "reused" ? 1 : holder, env: tableForeign, start: reaper + 1 });
+				exited = true;
+			}
+		},
+		beforeList() {
+			if (!atList || !readLate || exited) return;
+			endProcess(table, reaper);
+			exited = true;
+		},
+		onSignal(pid, signal) {
+			if (pid === holder && signal === "SIGTERM") {
+				change(table, changing, { env: tableHolder });
+				switched = true;
+				return;
+			}
+			if (pid === changing && signal === "SIGTERM") {
+				table.delete(middle);
+				change(table, changing, { parent: reaper });
+				if (when === "before") {
+					endProcess(table, reaper);
+					exited = true;
+				}
+				table.set(late, { parent: changing, env: tablePlain });
+				born = true;
+				return;
+			}
+			endProcess(table, pid);
+		},
+	});
+	expect([switched, born, readLate, exited]).toEqual([true, true, true, when !== "stays"]);
+	expect(stop.processes).toContain(changing);
+	const stops = when === "before" || reused;
+	expect(stop.processes.includes(late)).toBe(stops);
+	expect(table.has(late)).toBe(!stops);
+});
+
+test("a process new in the listing of /proc as the grace ends, whose first read returns no bytes, is read again in the extra look, and the notice names it", async () => {
+	// The first look after the holder's signal passes the grace, and its
+	// listing shows a process of the retired identity outside omp's tree.
+	// The first read of its environment returns no bytes, as while it
+	// execs; the exec is done just after.
+	const [holder, late] = [17_024_001, 17_024_002];
+	const table = new Map<number, TableProcess>([[holder, { parent: process.pid, env: tableHolder }]]);
+	let now = Date.now();
+	const clock = spyOn(Date, "now").mockImplementation(() => now);
+	let [lists, reads] = [0, 0];
+	try {
+		const stop = await stopOverTable(table, {
+			beforeList() {
+				if (++lists !== 2) return;
+				table.set(late, { parent: 1, env: [] });
+				now += 2_000;
+			},
+			beforeRead(pid, file, sync) {
+				if (pid === late && !sync && file === "environ" && ++reads === 1) queueMicrotask(() => change(table, late, { env: tableHolder }));
+			},
+			onSignal(pid) {
+				endProcess(table, pid);
+			},
+		});
+		// The read in the extra look, and the read checked by the start.
+		expect([lists, reads]).toEqual([3, 3]);
+		expect(stop.processes).toEqual([holder]);
+		expect(stop.unresolved).toEqual([late]);
+	} finally {
+		clock.mockRestore();
+	}
+});
+
+test("a child under a holder whose first read returns no bytes, as while it execs, is read again by pid and start after the holder exits, and stops for a key without a token file", async () => {
+	// At its SIGTERM, which it survives, the holder starts a child. The
+	// first read of the child's environment returns no bytes; just after,
+	// the child shows a key without a token file, and the holder exits.
+	const [holder, child] = [17_025_001, 17_025_002];
+	const table = new Map<number, TableProcess>([[holder, { parent: process.pid, env: tableHolder }]]);
+	let [born, empty, exited] = [false, false, false];
+	const stop = await stopOverTable(table, {
+		beforeRead(pid, file, sync) {
+			if (pid !== child || sync || file !== "environ" || empty) return;
+			change(table, child, { env: [] });
+			empty = true;
+			queueMicrotask(() => {
+				change(table, child, { env: ["HUMAN_FIXTURE_KEY=synthetic"] });
+				endProcess(table, holder);
+				exited = true;
+			});
+		},
+		onSignal(pid, signal) {
+			if (pid === holder && signal === "SIGTERM") {
+				table.set(child, { parent: holder, env: tableHolder });
+				born = true;
+				return;
+			}
+			endProcess(table, pid);
+		},
+	});
+	expect([born, empty, exited]).toEqual([true, true, true]);
+	expect(stop.processes).toContain(child);
+	expect(table.has(child)).toBe(false);
+});
+
+test("a process new in the listing of /proc whose first read returns no bytes, which the next look finds under a holder, does not keep the stop looking", async () => {
+	// A holder runs under a process of another omp's identity and survives
+	// SIGTERM. The listing of the first look after that signal shows a child
+	// of the holder that holds no key, whose first read returns no bytes,
+	// as while it execs; the exec is done just after. The next look's walk
+	// down the holder reads the child, and the holder exits at that look's
+	// listing. The look after that reads the child again and leaves it, as
+	// it runs under the process of the other identity; the stop then ends.
+	const [other, holder, child] = [17_026_001, 17_026_002, 17_026_003];
+	const table = new Map<number, TableProcess>([
+		[other, { parent: process.pid, env: tableForeign }],
+		[holder, { parent: other, env: tableHolder }],
+	]);
+	let [lists, empty] = [0, false];
+	const stop = await stopOverTable(table, {
+		beforeList() {
+			lists++;
+			if (lists === 2) table.set(child, { parent: holder, env: [] });
+			if (lists === 3) endProcess(table, holder);
+		},
+		beforeRead(pid, file, sync) {
+			if (pid !== child || sync || file !== "environ" || empty) return;
+			empty = true;
+			queueMicrotask(() => change(table, child, { env: tablePlain }));
+		},
+		onSignal(pid, signal) {
+			if (pid !== holder || signal !== "SIGTERM") endProcess(table, pid);
+		},
+	});
+	expect(empty).toBe(true);
+	expect(stop.processes).toEqual([holder]);
+	expect(table.has(child)).toBe(true);
+	expect(stop.unresolved).toEqual([]);
+	// The first look's listing, then one listing per look: the one that
+	// shows the child, the one at which the holder exits, and the one of the
+	// look that reads the child again, after which the stop ends.
+	expect(lists).toBe(4);
+});
+
 test("the first look reads each process the walk down omp's tree or the listing of /proc shows", async () => {
 	// Two processes start after the listing of /proc and before the walk
 	// reaches their parents: under a holder, one of another omp's identity;
@@ -3557,9 +3828,11 @@ test("a holder that ignores SIGTERM is killed", async () => {
 	fakeBroker(process.env.SECRETSD_SOCK as string);
 	humanTierGate.humanKeys = async () => new Set(["HUMAN_FIXTURE_KEY"]);
 	const owner = await mountSession("root-session");
+	// When its child ends first, `wait` returns, so it waits again: only its
+	// own signal ends it, whichever of the two the stop signals first.
 	const server = spawnFixture(
 		{ SECRETSD_SESSION_TOKEN_FILE: currentAnchor().state.tokenFile, HUMAN_FIXTURE_KEY: "synthetic" },
-		{ script: "trap '' TERM; sleep 300 & wait" },
+		{ script: "trap '' TERM; sleep 300 & wait; exec sleep 300" },
 	);
 	const serverChild = await childOf(server.pid);
 
