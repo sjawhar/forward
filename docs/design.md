@@ -501,11 +501,14 @@ request → pending → decrypting → granted ──(session end | lock | its o
     three listings. It does so too for one whose first read, checked by its
     start time, shows none, unless it runs under a process the stop ends:
     the first read of a new process is not checked, so only a checked read
-    ties a retired token file to it. A process read once stays so, for a
-    later look to read again; the walk up and the read just before a signal
-    read again, as after a failed read. A process read once with an empty
-    environment shows no bytes at each read: the stop never signals it, and
-    the notice names it.
+    ties a retired token file to it. One still waiting for a listing as the
+    stop returns, such as one new in the last look, is read then, between
+    two reads of its start, and the notice names it if it names a retired
+    token file. A process read once stays so, for a later look to read
+    again; the walk up and the read just before a signal read again, as
+    after a failed read. A process read once with an empty environment
+    shows no bytes at each read: the stop never signals it, and the notice
+    names it.
   - A read of `/proc` that fails without saying the process is gone or
     cannot be read by this uid (out of file descriptors, for example) is
     tried three times, 100 ms apart. The reads of the environment and

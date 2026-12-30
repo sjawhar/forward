@@ -3589,6 +3589,66 @@ test("a process new in the listing of /proc as the grace ends, whose first read 
 	}
 });
 
+test.each([
+	["one whose glance names the retired token file, and the exec too, is named", tableHolder, tableHolder, undefined, true],
+	["one whose glance has no bytes, and whose exec names the retired token file, is named", [], tableHolder, undefined, true],
+	["one that execs under another omp's identity is not named", tableHolder, tableForeign, undefined, false],
+	["one that stays empty is not named", tableHolder, [], undefined, false],
+	["one whose pid a later process holds as the stop reads it is not named", tableHolder, tableHolder, "reused", false],
+	["one whose pid names a process only between the stop's two reads of its start is not named", tableHolder, tableHolder, "between", false],
+	["one whose read fails, as the stop reads it, without saying the process is gone or cannot be read is not named", tableHolder, tableHolder, "error", false],
+] as const)("a process new in the extra look's listing of /proc whose reads there return no bytes, as while it execs, is read as the stop returns: %s", async (_case, glanced, exec, race, named) => {
+	// The first look after the holder's signal passes the grace with a
+	// process read once, so an extra look follows. Its listing shows a new
+	// process outside omp's tree. Its glance reads as `glanced`; each read
+	// after that in the look returns no bytes, as while it execs, and the
+	// exec is done just after. No listing follows the extra look. As the
+	// stop returns it reads the start, the environment and the start again.
+	const [holder, early, late] = [17_027_001, 17_027_002, 17_027_003];
+	const table = new Map<number, TableProcess>([[holder, { parent: process.pid, env: tableHolder }]]);
+	let now = Date.now();
+	const clock = spyOn(Date, "now").mockImplementation(() => now);
+	let [lists, reads] = [0, 0];
+	try {
+		const stop = await stopOverTable(table, {
+			beforeList() {
+				lists++;
+				if (lists === 2) {
+					table.set(early, { parent: 1, env: tableHolder });
+					now += 2_000;
+				}
+				if (lists === 3) {
+					table.delete(early);
+					table.set(late, { parent: 1, env: [...glanced] });
+				}
+			},
+			beforeRead(pid, file, sync) {
+				if (pid !== late) return;
+				if (sync) {
+					if (race === "reused" && file === "environ") change(table, late, { start: late + 1 });
+					if (race === "between" && file === "stat") table.delete(late);
+					if (race === "error" && file === "stat") throw Object.assign(new Error("fixture read error"), { code: "EIO" });
+					if (race === "between" && file === "environ") table.set(late, { parent: 1, env: [...exec] });
+					return;
+				}
+				if (file !== "environ") return;
+				if (++reads > 1) change(table, late, { env: [] });
+				queueMicrotask(() => change(table, late, { env: [...exec] }));
+			},
+			onSignal(pid) {
+				endProcess(table, pid);
+			},
+		});
+		// A glance with no bytes is the look's only read of the process.
+		expect([lists, reads]).toEqual([3, glanced.length === 0 ? 1 : 2]);
+		expect(stop.processes).toEqual([holder]);
+		expect(stop.unresolved).toEqual(named ? [late] : []);
+		expect(table.has(late)).toBe(true);
+	} finally {
+		clock.mockRestore();
+	}
+});
+
 test("a child under a holder whose first read returns no bytes, as while it execs, is read again by pid and start after the holder exits, and stops for a key without a token file", async () => {
 	// At its SIGTERM, which it survives, the holder starts a child. The
 	// first read of the child's environment returns no bytes; just after,

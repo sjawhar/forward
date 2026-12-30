@@ -457,11 +457,12 @@ export type HolderLedger = {
 /// again: read once, under a process it stopped or naming a retired token
 /// file, as it returned (and, read then, neither ended nor naming a token
 /// file not retired), or unreadable just before their signal, or read there
-/// with no bytes at each try. `unlisted` is why the names it used may be
-/// incomplete: the latest `secrets list` failed, or no list named a key and
-/// the one session start began failed or did not finish. `fallback` says no
-/// human-tier name was known then, so every descendant naming a retired token
-/// file counted as a holder.
+/// with no bytes at each try, or new in a listing with no bytes at each read
+/// until a read as it returned named a retired token file. `unlisted` is why
+/// the names it used may be incomplete: the latest `secrets list` failed, or
+/// no list named a key and the one session start began failed or did not
+/// finish. `fallback` says no human-tier name was known then, so every
+/// descendant naming a retired token file counted as a holder.
 export type HolderStop = { processes: number[]; survivors: number[]; unresolved: number[]; unlisted?: string; fallback: boolean };
 
 export function newHolderLedger(): HolderLedger {
@@ -779,11 +780,13 @@ export function signalSame(row: ProcessRow, signal: NodeJS.Signals): boolean {
 /// in the next listing, up to `PROC_TRIES` listings. So it does for one whose
 /// first read checked to be its own shows none, unless it runs under a
 /// process the stop ends: the first read of a new process is not checked, so
-/// only a checked read ties a retired token file to it. A process read once
-/// stays so, for a later look to read again; the walk up and the read just
-/// before a signal read again, as after a failed read. A process read once
-/// with an empty environment shows no bytes at each read: the stop never
-/// signals it, and reports it.
+/// only a checked read ties a retired token file to it. One still waiting
+/// for a listing as the stop returns, such as one new in the last look, is
+/// read then, between two reads of its start, and reported if it names a
+/// retired token file. A process read once stays so, for a later look to
+/// read again; the walk up and the read just before a signal read again, as
+/// after a failed read. A process read once with an empty environment shows
+/// no bytes at each read: the stop never signals it, and reports it.
 ///
 /// The first look reads each process the listing of `/proc` or the walk down
 /// omp's tree shows: the two run at once, so a process may show in only one.
@@ -1256,10 +1259,23 @@ export async function stopRetiredHolders(ledger: HolderLedger, retired: Readonly
 			}
 		})
 		.map(({ row }) => row.pid);
+	// Each process new in a listing whose reads had no bytes, as while it
+	// execs, and that still waits for a listing, if a read now, between two
+	// reads of its start, names a retired token file. No earlier read tied a
+	// retired token file to it, so one that fails names nothing.
+	const caught = [...blank.keys()].filter((pid) => {
+		try {
+			const start = readRowNow(pid)?.start;
+			const environ = readEnvironNow(pid);
+			return start !== undefined && Array.isArray(environ) && retiredMarker(environ) && readRowNow(pid)?.start === start;
+		} catch {
+			return false;
+		}
+	});
 	return {
 		processes: [...signalled],
 		survivors: [...live.keys()],
-		unresolved: [...unresolved, ...unread],
+		unresolved: [...unresolved, ...caught, ...unread],
 		...(unlisted === undefined ? {} : { unlisted }),
 		fallback,
 	};
