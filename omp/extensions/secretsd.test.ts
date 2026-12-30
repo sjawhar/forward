@@ -3649,6 +3649,83 @@ test.each([
 	}
 });
 
+test("a child of a holder under a process of another omp's identity keeps running when that process exits between the first look and the stop's next read of the holder's parent", async () => {
+	// The first look records the holder under the process of another omp's
+	// identity, and the child under the holder. That process exits as the
+	// walk down the holder lists its children again, so the holder runs under
+	// pid 1 when the stop next reads its parent: only the first look's record
+	// keeps the child from stopping with the holder.
+	const [foreign, holder, child] = [17_028_001, 17_028_002, 17_028_003];
+	const table = new Map<number, TableProcess>([
+		[foreign, { parent: process.pid, env: tableForeign }],
+		[holder, { parent: foreign, env: tableHolder }],
+		[child, { parent: holder, env: ["SECRETSD_SESSION_TOKEN_FILE=/fixture/retired"] }],
+	]);
+	let lists = 0;
+	const stop = await stopOverTable(table, {
+		beforeRead(pid, file) {
+			if (pid === holder && file === `task/${holder}/children` && ++lists === 2) endProcess(table, foreign);
+		},
+		onSignal(pid) {
+			endProcess(table, pid);
+		},
+	});
+	expect(lists).toBeGreaterThanOrEqual(2);
+	expect(table.has(foreign)).toBe(false);
+	expect(stop.processes).toEqual([holder]);
+	expect(table.has(child)).toBe(true);
+});
+
+test("a process the stop ends whose own mark of another omp's identity, from the walk up from its child in the extra look past the SIGTERM grace, is stale by its SIGKILL is killed", async () => {
+	// A holder's child without a key survives SIGTERM and starts a child of
+	// its own. The SIGTERM grace passes while that child waits for its second
+	// read, so an extra look follows. As the stop judges what that look
+	// added, the walk up from the child reads the process under another
+	// omp's identity, so the child keeps running; just after, the process
+	// execs back under the retired identity. No look reads it again before
+	// its SIGKILL.
+	const [holder, middle, child] = [17_029_001, 17_029_002, 17_029_003];
+	const named = ["SECRETSD_SESSION_TOKEN_FILE=/fixture/retired"];
+	const table = new Map<number, TableProcess>([
+		[holder, { parent: process.pid, env: tableHolder }],
+		[middle, { parent: holder, env: named }],
+	]);
+	let now = Date.now();
+	const clock = spyOn(Date, "now").mockImplementation(() => now);
+	let [lists, flipped] = [0, false];
+	const signals: Array<NodeJS.Signals | number | undefined> = [];
+	try {
+		const stop = await stopOverTable(table, {
+			beforeList() {
+				if (++lists === 3) now += 2_000;
+			},
+			beforeRead(pid, file, sync) {
+				if (pid !== middle || file !== "environ" || sync || lists < 3 || flipped) return;
+				change(table, middle, { env: tableForeign });
+				flipped = true;
+				queueMicrotask(() => change(table, middle, { env: named }));
+			},
+			onSignal(pid, signal) {
+				if (pid === middle) {
+					signals.push(signal);
+					if (signal === "SIGTERM") {
+						table.set(child, { parent: middle, env: named });
+						return;
+					}
+				}
+				endProcess(table, pid);
+			},
+		});
+		expect(flipped).toBe(true);
+		expect(signals).toEqual(["SIGTERM", "SIGKILL"]);
+		expect(table.has(middle)).toBe(false);
+		expect(stop.processes).toEqual([holder, middle]);
+		expect(table.has(child)).toBe(true);
+	} finally {
+		clock.mockRestore();
+	}
+});
+
 test("a child under a holder whose first read returns no bytes, as while it execs, is read again by pid and start after the holder exits, and stops for a key without a token file", async () => {
 	// At its SIGTERM, which it survives, the holder starts a child. The
 	// first read of the child's environment returns no bytes; just after,
