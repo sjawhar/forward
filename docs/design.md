@@ -442,13 +442,18 @@ request → pending → decrypting → granted ──(session end | lock | its o
     file. Such a process is read in two looks, at least 100 ms apart,
     before the stop takes it, because between fork and exec a child still
     shows its parent's environment. The second read finds it by pid and
-    start time, also after its parent exited. A notice names only the
-    signals the kernel accepted, each process still running after SIGKILL,
-    and each process the stop read only once before it ended, which it did
-    not signal.
+    start time, also after its parent exited. There a human-tier key takes
+    it also without the token file, since the first read showed where it
+    came from; under a process that names a token file not retired, only a
+    holder's evidence takes it. A notice names only the signals the kernel
+    accepted, each process still running after SIGKILL, and each process
+    the stop read only once before it ended, which it did not signal.
   - omp starts a stopped MCP server again at once, with the token file in
     use then. So a stop sends no signal until the broker steps of the
-    latest re-key, which register that identity, are done.
+    latest re-key, which register that identity, are done. That wait can
+    be long, so after it the stop reads each process again, and leaves out
+    each one that names a token file not retired by then, or runs under one
+    and shows no holder's evidence itself.
   - Re-keys that overlap share stops: one runs and one waits. Each covers
     the token files retired when it starts; one a later re-key retires waits
     for that re-key's broker steps. A re-key waits for its stop at most 25
