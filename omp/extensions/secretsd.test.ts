@@ -2081,9 +2081,22 @@ test("under a process the stop must not touch, only a holder stops: not the rest
 	humanTierGate.humanKeys = async () => new Set(["HUMAN_FIXTURE_KEY"]);
 	const ledger = newHolderLedger();
 	ledger.retired.add(retired);
+	// The holder's SIGTERM returns once its child has moved to another
+	// parent, as on a host where the holder exits at once.
+	let moved = false;
+	const kill = process.kill;
+	const killSpy = spyOn(process, "kill").mockImplementation(((pid: number, signal?: NodeJS.Signals | number) => {
+		const sent = kill.call(process, pid, signal);
+		if (pid === holder && signal === "SIGTERM") {
+			for (const deadline = Date.now() + 10_000; rowOf(child).ppid === holder && Date.now() < deadline; );
+			moved = rowOf(child).ppid !== holder;
+		}
+		return sent;
+	}) as typeof process.kill);
 
-	const stop = await stopRetiredHolders(ledger);
+	const stop = await stopRetiredHolders(ledger).finally(() => killSpy.mockRestore());
 
+	expect(moved).toBe(true);
 	expect(stop.processes).toEqual([holder]);
 	expect(running(holder)).toBe(false);
 	expect([leader.pid, member, plain, child].map(running)).toEqual([true, true, true, true]);

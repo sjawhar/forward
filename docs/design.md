@@ -455,7 +455,9 @@ request → pending → decrypting → granted ──(session end | lock | its o
     be long, so after it the stop reads each process again just before its
     own signal, and the processes above it from the parent it has then. It
     leaves out each one that names a token file not retired by then, or
-    runs under one and shows no holder's evidence itself.
+    runs under one and shows no holder's evidence itself. It signals each
+    process before the processes above it, so a process that exits on its
+    signal moves no child the stop has yet to read.
   - A read of `/proc` that fails without saying the process is gone or
     cannot be read by this uid (out of file descriptors, for example) is
     tried three times, 100 ms apart. A process still unread then just

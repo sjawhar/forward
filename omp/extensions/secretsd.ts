@@ -680,7 +680,8 @@ export function signalSame(row: ProcessRow, signal: NodeJS.Signals): boolean {
 /// each process again just before its own signal, and the processes above it
 /// from the parent it has then, and leaves out each one that names a token
 /// file not retired by then, or runs under one and shows no holder's evidence
-/// itself.
+/// itself. It signals each process before the processes above it, so one that
+/// exits on its signal moves no child the stop has yet to read.
 ///
 /// The first look reads each process the listing of `/proc` or the walk down
 /// omp's tree shows: the two run at once, so a process may show in only one.
@@ -854,9 +855,18 @@ export async function stopRetiredHolders(ledger: HolderLedger, retired: Readonly
 	// Reads each process again just before its own signal, once the latest
 	// re-key's broker steps are done, and again if a later re-key came
 	// meanwhile. A process the stop may no longer take leaves `tracked`, and so
-	// does one it cannot read, which it reports.
+	// does one it cannot read, which it reports. Each process comes before
+	// the processes above it: a process that exits on its signal moves each
+	// child to another parent, out from under a process that may keep the
+	// child from the stop.
 	const send = async (rows: Iterable<ProcessRow>, signal: NodeJS.Signals) => {
-		for (const row of [...rows]) {
+		const batch = new Map([...rows].map((row) => [row.pid, row]));
+		const depth = (row: ProcessRow) => {
+			let above = 0;
+			for (let parent = batch.get(row.ppid); parent && above < batch.size; parent = batch.get(parent.ppid)) above++;
+			return above;
+		};
+		for (const row of [...batch.values()].sort((a, b) => depth(b) - depth(a))) {
 			let take: boolean | undefined;
 			try {
 				for (let latest: Promise<unknown> | undefined; latest !== ledger.latest; ) {
