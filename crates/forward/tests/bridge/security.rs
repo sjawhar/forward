@@ -34,14 +34,14 @@ fn wait_for_exit(child: &mut Child) -> Option<std::process::ExitStatus> {
 
 #[test]
 fn wildcard_listen_is_refused_before_serve_opens_tcp_ports() {
-    // Given: free ports for both TCP listeners and a wildcard bridge configuration.
+    // Keep both ports occupied so any bind before validation fails.
     let bridge_probe = TcpListener::bind("127.0.0.1:0").unwrap();
     let bridge_port = bridge_probe.local_addr().unwrap().port();
     let file_probe = TcpListener::bind("127.0.0.1:0").unwrap();
     let file_port = file_probe.local_addr().unwrap().port();
-    drop((bridge_probe, file_probe));
     let directory = tempfile::tempdir().unwrap();
     let config = directory.path().join("config.toml");
+    let stderr_path = directory.path().join("stderr");
     std::fs::write(
         &config,
         format!("listen = \"0.0.0.0\"\nbridge_port = {bridge_port}\n"),
@@ -52,30 +52,36 @@ fn wildcard_listen_is_refused_before_serve_opens_tcp_ports() {
         .arg("--config")
         .arg(&config)
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::from(std::fs::File::create(&stderr_path).unwrap()))
         .spawn()
         .unwrap();
 
     // When: the command starts.
     let status = wait_for_exit(&mut child);
 
-    // Then: configuration failure ends it before either listener can remain bound.
+    // Then: serve reports the configuration error before attempting either bind.
     let Some(status) = status else {
         child.kill().unwrap();
         child.wait().unwrap();
         panic!("forward serve accepted a wildcard listen configuration");
     };
-    assert!(!status.success());
-    assert!(TcpListener::bind(("127.0.0.1", bridge_port)).is_ok());
-    assert!(TcpListener::bind(("127.0.0.1", file_port)).is_ok());
+    let stderr = std::fs::read_to_string(stderr_path).unwrap();
+    assert!(!status.success(), "forward serve succeeded: {stderr}");
+    assert!(
+        stderr.contains(r#"forward: listen must be a literal IP address, got "0.0.0.0""#),
+        "expected a wildcard listen refusal, got: {stderr}"
+    );
+    assert!(
+        !stderr.contains("could not bind") && !stderr.contains("Address already in use"),
+        "forward serve attempted to bind before rejecting the wildcard listen: {stderr}"
+    );
 }
 
 #[test]
 fn bridge_serve_refuses_wildcard_listen_before_binding_a_port() {
-    // Given: a probed free bridge port and a wildcard listener configuration.
+    // Keep the bridge port occupied so a premature bind returns an OS error.
     let port_probe = TcpListener::bind("127.0.0.1:0").unwrap();
     let bridge_port = port_probe.local_addr().unwrap().port();
-    drop(port_probe);
     let mut bridge_cfg = cfg(bridge_port);
     bridge_cfg.listen = "0.0.0.0".to_owned();
     let armed = forward::bridge::Armed::new(bridge_cfg.clone());
@@ -90,11 +96,20 @@ fn bridge_serve_refuses_wildcard_listen_before_binding_a_port() {
         .expect("bridge serve did not return for invalid configuration");
 
     // Then: validation returns an error before the bridge can bind its port.
-    assert!(matches!(
-        result,
-        Err(forward::bridge::BridgeError::Bind { .. })
-    ));
-    assert!(TcpListener::bind(("127.0.0.1", bridge_port)).is_ok());
+    let forward::bridge::BridgeError::Bind { source, .. } =
+        result.expect_err("bridge serve accepted a wildcard listen configuration");
+    assert!(
+        matches!(
+            source
+                .get_ref()
+                .and_then(|error| error.downcast_ref::<forward::config::ConfigError>()),
+            Some(forward::config::ConfigError::Address {
+                field: "listen",
+                value,
+            }) if value == "0.0.0.0"
+        ),
+        "expected a wildcard listen refusal, got: {source}"
+    );
 }
 
 #[test]

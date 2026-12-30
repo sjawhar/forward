@@ -24,16 +24,23 @@ fn wait_for_socket(path: &Path) {
     panic!("arming socket never appeared at {}", path.display());
 }
 
-fn wait_for_bridge(port: u16) {
+fn wait_for_bridge(port: u16, stderr_path: &Path) -> bool {
+    let listening = format!("forward: callback bridge on 127.0.0.1:{port}");
+    let port_taken = format!(
+        "forward: could not bind callback bridge on 127.0.0.1:{port}: Address already in use"
+    );
     for _ in 0..100 {
-        // A probe connection sends no CONNECT line, so the bridge refuses it.
-        // All this proves is that the listener is bound.
-        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            return;
+        let stderr = std::fs::read_to_string(stderr_path).unwrap();
+        if stderr.lines().any(|line| line == listening) {
+            return true;
+        }
+        if stderr.contains(&port_taken) {
+            return false;
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    panic!("callback bridge never bound port {port}");
+    let stderr = std::fs::read_to_string(stderr_path).unwrap();
+    panic!("callback bridge never bound port {port}: {stderr}");
 }
 
 #[test]
@@ -161,31 +168,40 @@ fn serve_shares_one_armed_set_between_the_socket_and_the_bridge() {
         stream.write_all(b"pong").unwrap();
     });
 
-    // And: a real `forward serve`, given its own runtime directory and a bridge
-    // port the kernel chose, so parallel tests and a real devbox daemon cannot
-    // collide with it. The probe listener is released before the child binds.
-    let probe = TcpListener::bind("127.0.0.1:0").unwrap();
-    let bridge_port = probe.local_addr().unwrap().port();
-    drop(probe);
-    let dir = tempfile::tempdir().unwrap();
-    let config = dir.path().join("config.toml");
-    std::fs::write(
-        &config,
-        format!("bridge_port = {bridge_port}\ngrant_port = 0\n"),
-    )
-    .unwrap();
-    let child = std::process::Command::new(env!("CARGO_BIN_EXE_forward"))
-        .args(["serve", "--port", "0"])
-        .arg("--config")
-        .arg(&config)
-        .env("XDG_RUNTIME_DIR", dir.path())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let _guard = Kill(child);
-    let socket = dir.path().join("forward/arm.sock");
+    // Wait for this child to report its bind. Another listener may take the
+    // port between releasing our probe and the child binding it.
+    let (runtime_dir, _guard, bridge_port) = (0..5)
+        .find_map(|_| {
+            let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+            let bridge_port = probe.local_addr().unwrap().port();
+            let runtime_dir = tempfile::tempdir().unwrap();
+            let config = runtime_dir.path().join("config.toml");
+            std::fs::write(
+                &config,
+                format!("bridge_port = {bridge_port}\ngrant_port = 0\n"),
+            )
+            .unwrap();
+            let stderr_path = runtime_dir.path().join("stderr");
+            let stderr = std::fs::File::create(&stderr_path).unwrap();
+            drop(probe);
+            let child = std::process::Command::new(env!("CARGO_BIN_EXE_forward"))
+                .args(["serve", "--port", "0"])
+                .arg("--config")
+                .arg(&config)
+                .env("XDG_RUNTIME_DIR", runtime_dir.path())
+                .stderr(Stdio::from(stderr))
+                .spawn()
+                .unwrap();
+            let guard = Kill(child);
+            if wait_for_bridge(bridge_port, &stderr_path) {
+                Some((runtime_dir, guard, bridge_port))
+            } else {
+                None
+            }
+        })
+        .expect("every probed callback bridge port was taken before the child could bind");
+    let socket = runtime_dir.path().join("forward/arm.sock");
     wait_for_socket(&socket);
-    wait_for_bridge(bridge_port);
 
     // When: a local process arms the callback port over the socket, as
     // `forward open` does, and a peer then asks the bridge for that port.
