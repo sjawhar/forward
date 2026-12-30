@@ -21,10 +21,10 @@
  * - exposes the bundled using-secrets skill
  * - on owner shutdown, aborts requests and removes the token file before
  *   attempting to unregister that anchor
- * - on a re-key (/new, /resume, /fork), also stops every process that holds a
- *   human-tier key under the retired identity, so an MCP server the previous
- *   session started cannot answer the next one from a key it already read
- *   (see `stopRetiredHolders`)
+ * - on a re-key (/new, /resume, /fork), also stops each process omp started
+ *   that may hold a human-tier key under a retired identity, so an MCP server
+ *   the previous session started cannot answer the next one from a key it
+ *   already read (see `stopRetiredHolders`)
  *
  * omp mints UUIDv7 session IDs, which fit SESSION_ID_PATTERN with the suffix.
  *
@@ -97,6 +97,8 @@ export type SharedAnchor = {
 	/// broker registration is torn down -- so a request racing teardown fails
 	/// loudly instead of resurrecting a dead anchor's registration.
 	abort: AbortController;
+	/// Shared by every anchor of this tree: see `HolderLedger`.
+	holders: HolderLedger;
 };
 
 /// `Symbol.for` (not a module-level `let`) because omp's per-session
@@ -158,6 +160,7 @@ function createAnchor(sessionID: string): SharedAnchor {
 		registered: false,
 		registration: null,
 		abort: new AbortController(),
+		holders: newHolderLedger(),
 	};
 }
 
@@ -300,14 +303,22 @@ export type HumanTierGate = {
 	humanKeys(): Promise<ReadonlySet<string> | { error: string }>;
 };
 
-async function run(argv: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
+async function run(argv: string[], timeoutMs?: number): Promise<{ code: number; stdout: string; stderr: string }> {
 	const child = Bun.spawn(argv, { stdin: "ignore", stdout: "pipe", stderr: "pipe", env: process.env });
-	const [stdout, stderr, code] = await Promise.all([
-		new Response(child.stdout).text(),
-		new Response(child.stderr).text(),
-		child.exited,
-	]);
-	return { code, stdout, stderr };
+	const result = Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]).then(
+		([stdout, stderr, code]) => ({ code, stdout, stderr }),
+	);
+	if (timeoutMs === undefined) return result;
+	const late = Promise.withResolvers<never>();
+	const timer = setTimeout(() => {
+		child.kill("SIGKILL");
+		late.reject(new Error(`${argv.join(" ")} did not finish within ${timeoutMs} ms`));
+	}, timeoutMs);
+	try {
+		return await Promise.race([result, late.promise]);
+	} finally {
+		clearTimeout(timer);
+	}
 }
 
 export const defaultHumanTierGate: HumanTierGate = {
@@ -338,7 +349,7 @@ export const defaultHumanTierGate: HumanTierGate = {
 	},
 	async humanKeys() {
 		try {
-			const { code, stdout, stderr } = await run(["secrets", "list"]);
+			const { code, stdout, stderr } = await run(["secrets", "list"], holderTimeouts.listMs);
 			if (code !== 0) return { error: stderr.trim().split("\n")[0] || `secrets list exited ${code}` };
 			// `KEY  (human tier: <source>)`, with `; ALSO agent tier ...` when
 			// both tiers hold the name: a grant still releases it.
@@ -396,76 +407,183 @@ export function brokerOnlyGuidance(key: string, sessionID: string, registered: b
 /// then after SIGKILL. omp gives a session event handler 30 seconds.
 const HOLDER_TERM_GRACE_MS = 1_000;
 const HOLDER_KILL_GRACE_MS = 1_000;
-const HOLDER_POLL_MS = 20;
-/// How many `/proc/<pid>/environ` files a scan reads at once.
+/// How often a stop looks again while it waits.
+const HOLDER_POLL_MS = 100;
+/// How many `/proc` files a scan reads at once.
 const SCAN_BATCH = 64;
+const TOKEN_MARKER = "SECRETSD_SESSION_TOKEN_FILE=";
+
+/// Limits a test may shorten. `secrets list` reads every source root and may
+/// wait on sops, and a re-key must finish inside omp's 30 s handler deadline.
+export const holderTimeouts = { listMs: 5_000 };
 
 /// One process as `/proc/<pid>/stat` describes it. `start` (clock ticks after
-/// boot) tells the scanned process from a later one that reuses its pid.
-type ProcessRow = { pid: number; pgid: number; start: string };
+/// boot) tells the process that was read from a later one that reuses its pid.
+export type ProcessRow = { pid: number; ppid: number; pgid: number; sid: number; start: string };
 
-/// A process whose initial environment names the retired token file, with the
-/// names of the variables in that environment.
-type Carrier = ProcessRow & { names: string[] };
+/// What every anchor of one tree shares across its re-keys (a re-key copies
+/// the reference): each token file it gave up, every human-tier name a
+/// `secrets list` in this process reported, and the stop the last re-key began.
+export type HolderLedger = { retired: Set<string>; humanKeys: Set<string>; stop: Promise<unknown> };
 
-/// What one re-key stopped. `groups` are process group ids, `processes` single
-/// pids, `survivors` the scanned pids still alive after SIGKILL's grace.
-/// `unlisted` is why `secrets list` gave no human-tier names, when it gave
-/// none: then every process of the retired identity was stopped.
-export type HolderStop = { groups: number[]; processes: number[]; survivors: number[]; unlisted?: string };
+/// What one stop did. `groups` are process group ids and `processes` pids it
+/// signalled one by one; `survivors` are pids of those that still ran after
+/// SIGKILL's grace. `unlisted` is why `secrets list` failed, when it did;
+/// `fallback` says no human-tier name was known, so every process of omp's
+/// tree started under a retired identity was signalled.
+export type HolderStop = { groups: number[]; processes: number[]; survivors: number[]; unlisted?: string; fallback: boolean };
 
-function readRow(pid: number): (ProcessRow & { gone: boolean }) | undefined {
+export function newHolderLedger(): HolderLedger {
+	return { retired: new Set(), humanKeys: new Set(), stop: Promise.resolve() };
+}
+
+/// `/proc/<pid>/stat` as a row; a zombie is none.
+function parseRow(pid: number, stat: string): ProcessRow | undefined {
+	// The command name in parentheses may hold spaces and parentheses.
+	const fields = stat.slice(stat.lastIndexOf(") ") + 2).split(" ");
+	if (fields[0] === "Z" || fields[0] === "X") return undefined;
+	return { pid, ppid: Number(fields[1]), pgid: Number(fields[2]), sid: Number(fields[3]), start: fields[19] };
+}
+
+/// The running process `pid` names now, or none.
+async function readRow(pid: number): Promise<ProcessRow | undefined> {
 	try {
-		const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
-		// The command name in parentheses may hold spaces and parentheses.
-		const fields = stat.slice(stat.lastIndexOf(") ") + 2).split(" ");
-		return { pid, pgid: Number(fields[2]), start: fields[19], gone: fields[0] === "Z" || fields[0] === "X" };
+		return parseRow(pid, await readFile(`/proc/${pid}/stat`, "utf8"));
 	} catch {
 		return undefined;
 	}
 }
 
-/// The scanned process is still running: same pid, same start, not a zombie.
-function alive(row: ProcessRow): boolean {
-	const now = readRow(row.pid);
-	return now !== undefined && !now.gone && now.start === row.start;
-}
-
-/// Every process, under any parent, whose initial environment names exactly
-/// `tokenFile`. Only this anchor minted that path (`issueAnchorIdentity` adds
-/// a random suffix), so a match is a process started under the retired
-/// identity, however it was started and wherever it was reparented. A process
-/// of another user cannot be read, and cannot have been given this path.
-async function scanCarriers(tokenFile: string): Promise<Carrier[]> {
-	const marker = `SECRETSD_SESSION_TOKEN_FILE=${tokenFile}`;
-	const pids = (await readdir("/proc"))
-		.filter((entry) => /^\d+$/.test(entry))
-		.map(Number)
-		.filter((pid) => pid !== process.pid);
-	const carriers: Carrier[] = [];
-	for (let index = 0; index < pids.length; index += SCAN_BATCH) {
-		await Promise.all(
-			pids.slice(index, index + SCAN_BATCH).map(async (pid) => {
-				let environ: string;
-				try {
-					environ = await readFile(`/proc/${pid}/environ`, "utf8");
-				} catch {
-					return; // exited, or not this user's
-				}
-				const entries = environ.split("\0");
-				if (!entries.includes(marker)) return;
-				const row = readRow(pid);
-				if (!row || row.gone) return;
-				const names = entries.map((entry) => entry.slice(0, Math.max(entry.indexOf("="), 0))).filter(Boolean);
-				carriers.push({ pid, pgid: row.pgid, start: row.start, names });
-			}),
-		);
+/// The same, read synchronously, so that nothing else runs between this read
+/// and the signal that follows it.
+function readRowNow(pid: number): ProcessRow | undefined {
+	try {
+		return parseRow(pid, readFileSync(`/proc/${pid}/stat`, "utf8"));
+	} catch {
+		return undefined;
 	}
-	return carriers;
 }
 
-/// Stop every process that holds a human-tier key under the retired identity
-/// whose token file was `tokenFile`.
+/// Whether `row`'s pid still names the process that was read: running, with
+/// the same start.
+async function same(row: ProcessRow): Promise<boolean> {
+	return (await readRow(row.pid))?.start === row.start;
+}
+
+/// `pid`'s children, from each of its threads' `/proc/<pid>/task/<tid>/children`.
+async function childrenOf(pid: number): Promise<number[]> {
+	let tids: string[];
+	try {
+		tids = await readdir(`/proc/${pid}/task`);
+	} catch {
+		return [];
+	}
+	const lists = await Promise.all(
+		tids.map((tid) =>
+			readFile(`/proc/${pid}/task/${tid}/children`, "utf8").then(
+				(text) => text.split(" ").filter(Boolean).map(Number),
+				(): number[] => [],
+			),
+		),
+	);
+	return lists.flat();
+}
+
+/// Rows of every running descendant of `roots`, roots left out. The stop
+/// walks down from the processes it needs instead of reading every process's
+/// `stat`: on a box with 19,000 processes, 14,000 of them kernel threads and
+/// other users' processes, reading every `stat` took 7 s.
+async function descendantRows(roots: number[]): Promise<Map<number, ProcessRow>> {
+	const found = new Map<number, ProcessRow>();
+	const skip = new Set(roots);
+	for (let parents = new Set(roots); parents.size > 0; ) {
+		const children = new Set((await Promise.all([...parents].map(childrenOf))).flat());
+		const rows = await Promise.all([...children].filter((pid) => !skip.has(pid) && !found.has(pid)).map(readRow));
+		// A listed pid that has since ended may name a new process elsewhere.
+		const next = rows.filter((row): row is ProcessRow => row !== undefined && parents.has(row.ppid));
+		for (const row of next) found.set(row.pid, row);
+		parents = new Set(next.map((row) => row.pid));
+	}
+	return found;
+}
+
+/// The real uid `/proc/<pid>/status` names, which stays readable when the
+/// process made itself non-dumpable (its `/proc/<pid>` then belongs to root).
+function realUid(pid: number): number | undefined {
+	try {
+		const match = /^Uid:\s+(\d+)/m.exec(readFileSync(`/proc/${pid}/status`, "utf8"));
+		return match ? Number(match[1]) : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/// The token file an environment names, if any.
+function markerOf(environ: string[]): string | undefined {
+	return environ.find((entry) => entry.startsWith(TOKEN_MARKER))?.slice(TOKEN_MARKER.length);
+}
+
+/// `pid`'s initial environment, or none when it cannot be read. Only a first
+/// look: nothing ties it to a row yet.
+async function glance(pid: number): Promise<string[]> {
+	return readFile(`/proc/${pid}/environ`, "utf8").then(
+		(text) => text.split("\0"),
+		(): string[] => [],
+	);
+}
+
+/// `row`'s initial environment, or why there is none. `gone`: the pid ended,
+/// or named another process by the time the read returned. `unreadable`: this
+/// uid may not read it (a process that made itself non-dumpable, or another
+/// user's).
+async function readEnviron(row: ProcessRow): Promise<string[] | "gone" | "unreadable"> {
+	let environ: string;
+	try {
+		environ = await readFile(`/proc/${row.pid}/environ`, "utf8");
+	} catch (error) {
+		const code = error instanceof Error && "code" in error ? error.code : undefined;
+		return (code === "EACCES" || code === "EPERM") && (await same(row)) ? "unreadable" : "gone";
+	}
+	// The start, read again: a pid reused during the read gave another
+	// process's environment.
+	return (await same(row)) ? environ.split("\0") : "gone";
+}
+
+/// Signals `row`'s process if its pid still names it. A pid reused after the
+/// scan names another process, which is left alone. Linux still lets the pid
+/// be reused between this check and the signal: a window of microseconds that
+/// needs a full pid wrap to land on this pid.
+export function signalSame(row: ProcessRow, signal: NodeJS.Signals): boolean {
+	if (readRowNow(row.pid)?.start !== row.start) return false;
+	try {
+		process.kill(row.pid, signal);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+/// Signals the process group of `members`, rows of one group read before,
+/// if one of them still runs in that group. A group id names its group for
+/// as long as any process remains in it; once none does, the id may name a
+/// new group, which is left alone. The same pid-reuse window as `signalSame`
+/// remains.
+export function signalGroup(members: ProcessRow[], signal: NodeJS.Signals): boolean {
+	const member = members.find((row) => {
+		const now = readRowNow(row.pid);
+		return now?.start === row.start && now.pgid === row.pgid && now.sid === row.sid;
+	});
+	if (!member || members.some((row) => row.pgid !== member.pgid || row.sid !== member.sid)) return false;
+	try {
+		process.kill(-member.pgid, signal);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+/// Stop every process that may still hold a human-tier key the grants of a
+/// retired identity released, so the next session must get its own grant.
 ///
 /// Unregistering a retired anchor revokes its grants, but a process that read
 /// a key under one of them keeps the value in memory: `secrets KEY -- cmd`
@@ -480,85 +598,170 @@ async function scanCarriers(tokenFile: string): Promise<Carrier[]> {
 /// (dispatch://INFRA-9191/ask/411b032c-3c4f-4a8e-8cd2-a96206cf718e). A held
 /// value cannot be revoked, so the process holding it stops. omp starts again
 /// an MCP stdio server whose process exits, with this process's environment,
-/// which by then names the new token file, so its `secrets KEY -- server`
-/// needs the new session's own grant.
+/// which by then names `current`, so its `secrets KEY -- server` needs the new
+/// session's own grant.
 ///
-/// A holder is a process whose initial environment (`/proc/<pid>/environ`)
-/// names the retired token file and has a variable named after a human-tier
-/// key. An agent-tier key needs no grant, so a process holding only those
-/// keeps running: the next session would read them again with no approval. If
-/// `secrets list` cannot name the human-tier keys, every process of the
-/// retired identity stops, since none can be shown to hold no granted key: omp
-/// starts an MCP or LSP server it loses again when it is next needed.
+/// The scope is processes this omp started: its descendants, and any process
+/// whose initial environment names a token file in `ledger.retired`, which
+/// only this tree minted (`issueAnchorIdentity` adds a random suffix), however
+/// it was reparented. A process naming `current`, or a descendant naming
+/// another tree's token file (a nested omp's), is never selected. Within that
+/// scope a holder is a process with a variable named after a human-tier key
+/// (every name a `secrets list` in this process reported, so a key removed
+/// from the catalog since still counts), or a descendant of this uid whose
+/// environment cannot be read. An agent-tier key needs no grant, so a process
+/// holding only those keeps running. When no human-tier name is known at all,
+/// every descendant naming a retired token file is a holder.
 ///
-/// A holder in a process group whose leader also names the retired token file
-/// (omp starts each MCP stdio server in a session of its own) stops with its
-/// whole group, so a child it started stops too. Any other holder stops alone;
-/// omp's own process group is never signalled. SIGTERM first, SIGKILL after
-/// `HOLDER_TERM_GRACE_MS`, as omp's own MCP transport closes a server.
-export async function stopRetiredHolders(tokenFile: string): Promise<HolderStop> {
-	const [carriers, listed] = await Promise.all([scanCarriers(tokenFile), humanTierGate.humanKeys()]);
-	const unlisted = "error" in listed ? listed.error : undefined;
-	const humanKeys = "error" in listed ? undefined : listed;
-	const holders = carriers.filter(
-		(carrier) => humanKeys === undefined || carrier.names.some((name) => humanKeys.has(name)),
-	);
-	const ownGroup = readRow(process.pid)?.pgid;
-	const leaders = new Set(carriers.map((carrier) => carrier.pid));
-	const groups = new Map<number, Carrier[]>();
-	const singles = new Map<number, Carrier>();
-	for (const holder of holders) {
-		if (holder.pgid !== ownGroup && leaders.has(holder.pgid)) {
-			groups.set(
-				holder.pgid,
-				carriers.filter((carrier) => carrier.pgid === holder.pgid),
-			);
-		} else {
-			singles.set(holder.pid, holder);
-		}
+/// A holder whose process group this tree made (the group's leader is in the
+/// scope, or the holder is a descendant in a session other than omp's: omp
+/// starts each MCP stdio server in a session of its own) stops with that whole
+/// group; omp's own group is never signalled. Any other holder stops with its
+/// descendants. While it waits the stop looks again and adds each process a
+/// stopping process forked, and each new process naming a retired token file.
+/// SIGTERM first; SIGKILL after `HOLDER_TERM_GRACE_MS` to whatever of that is
+/// left, as omp's own MCP transport closes a server.
+///
+/// It finds descendants through `/proc/<pid>/task/<tid>/children`
+/// (CONFIG_PROC_CHILDREN), and throws on a kernel without it.
+export async function stopRetiredHolders(ledger: HolderLedger, current: string): Promise<HolderStop> {
+	if (!existsSync(`/proc/${process.pid}/task/${process.pid}/children`)) {
+		throw new Error("this kernel has no /proc/<pid>/task/<tid>/children, which the stop needs to find omp's processes");
 	}
-	for (const pgid of groups.keys()) singles.delete(pgid);
-	const watched = [...[...groups.values()].flat(), ...singles.values()];
-
-	const signal = (name: NodeJS.Signals) => {
-		for (const [pgid, members] of groups) {
-			// While a scanned member runs, the group id cannot name another group.
-			if (!members.some(alive)) continue;
-			try {
-				process.kill(-pgid, name);
-			} catch {
-				// Gone between the check and the signal.
-			}
-		}
-		for (const [pid, row] of singles) {
-			if (!alive(row)) continue;
-			try {
-				process.kill(pid, name);
-			} catch {
-				// Gone between the check and the signal.
-			}
-		}
+	const [entries, own, tree, listed] = await Promise.all([
+		readdir("/proc"),
+		readRow(process.pid),
+		descendantRows([process.pid]),
+		humanTierGate.humanKeys(),
+	]);
+	const unlisted = "error" in listed ? listed.error : undefined;
+	if (!("error" in listed)) for (const name of listed) ledger.humanKeys.add(name);
+	const fallback = unlisted !== undefined && ledger.humanKeys.size === 0;
+	const uid = process.getuid?.();
+	const retiredMarker = (environ: string[]) => {
+		const marker = markerOf(environ);
+		return marker !== undefined && ledger.retired.has(marker);
 	};
-	const settle = async (graceMs: number) => {
+
+	// Processes in scope, the descendants naming `current`, and the holders.
+	const scope = new Map<number, ProcessRow>();
+	const ours = new Set<number>();
+	const holders: ProcessRow[] = [];
+	const sort = async (pid: number) => {
+		const inTree = tree.has(pid);
+		// Outside the tree, one read of the environment settles most processes.
+		const row = tree.get(pid) ?? (retiredMarker(await glance(pid)) ? await readRow(pid) : undefined);
+		if (!row) return;
+		const environ = await readEnviron(row);
+		if (environ === "gone") return;
+		if (environ === "unreadable") {
+			if (inTree && realUid(pid) === uid && (await same(row))) {
+				scope.set(pid, row);
+				holders.push(row);
+			}
+			return;
+		}
+		const marker = markerOf(environ);
+		if (marker === current) {
+			ours.add(pid);
+			return;
+		}
+		const retired = marker !== undefined && ledger.retired.has(marker);
+		if (!inTree && !retired) return;
+		scope.set(pid, row);
+		if (marker !== undefined && !retired) return; // a nested omp's tree
+		const holds = fallback
+			? inTree && retired
+			: environ.some((entry) => ledger.humanKeys.has(entry.slice(0, Math.max(entry.indexOf("="), 0))));
+		if (holds) holders.push(row);
+	};
+	const seen = new Set(entries.filter((entry) => /^\d+$/.test(entry)).map(Number));
+	const pids = [...seen].filter((pid) => pid !== process.pid);
+	for (let index = 0; index < pids.length; index += SCAN_BATCH) await Promise.all(pids.slice(index, index + SCAN_BATCH).map(sort));
+
+	const groups = new Map<number, number>(); // pgid -> sid
+	const alone: ProcessRow[] = [];
+	for (const holder of holders) {
+		const made =
+			own !== undefined &&
+			holder.pgid !== own.pgid &&
+			(scope.has(holder.pgid) || (tree.has(holder.pid) && holder.sid !== own.sid));
+		if (made) groups.set(holder.pgid, holder.sid);
+		else alone.push(holder);
+	}
+	const inGroup = (row: ProcessRow) => groups.get(row.pgid) === row.sid;
+	// Every process the stop ends: each holder stopped alone, each process in
+	// scope in a group being stopped, and the descendants of all of them.
+	const roots = [...alone, ...[...scope.values()].filter(inGroup)];
+	const tracked = new Map(roots.map((row) => [row.pid, row]));
+	for (const [pid, row] of await descendantRows([...tracked.keys()])) if (!ours.has(pid)) tracked.set(pid, row);
+
+	// `live` holds the current row of each tracked process still running.
+	let live = new Map(tracked);
+	const signalAll = (signal: NodeJS.Signals, rows: Iterable<ProcessRow>) => {
+		const reached = new Set<number>();
+		const list = [...rows];
+		for (const [pgid, sid] of groups) {
+			const members = list.filter((row) => row.pgid === pgid && row.sid === sid);
+			if (members.length > 0 && signalGroup(members, signal)) for (const row of members) reached.add(row.pid);
+		}
+		for (const row of list) if (!reached.has(row.pid)) signalSame(row, signal);
+	};
+	// Reads each tracked process again, and adds its new children and each new
+	// process naming a retired token file. Returns the added.
+	const look = async () => {
+		const next = new Map<number, ProcessRow>();
+		await Promise.all(
+			[...tracked.values()].map(async (row) => {
+				const now = await readRow(row.pid);
+				if (now?.start === row.start) next.set(row.pid, now);
+			}),
+		);
+		const added: ProcessRow[] = [];
+		const adopt = (row: ProcessRow) => {
+			if (tracked.get(row.pid)?.start === row.start) return;
+			tracked.set(row.pid, row);
+			next.set(row.pid, row);
+			added.push(row);
+		};
+		for (const row of (await descendantRows([...next.keys()])).values()) adopt(row);
+		const fresh = (await readdir("/proc")).filter((entry) => /^\d+$/.test(entry)).map(Number).filter((pid) => !seen.has(pid));
+		for (const pid of fresh) seen.add(pid);
+		await Promise.all(
+			fresh.map(async (pid) => {
+				if (!retiredMarker(await glance(pid))) return;
+				const row = await readRow(pid);
+				const environ = row && (await readEnviron(row));
+				if (row && Array.isArray(environ) && retiredMarker(environ)) adopt(row);
+			}),
+		);
+		live = next;
+		return added;
+	};
+	const settle = async (signal: NodeJS.Signals, graceMs: number) => {
 		const deadline = Date.now() + graceMs;
-		while (watched.some(alive) && Date.now() < deadline) await Bun.sleep(HOLDER_POLL_MS);
+		for (;;) {
+			// One by one: signalling a whole group again would run each of its
+			// processes' handlers again, and one may fork again.
+			for (const row of await look()) signalSame(row, signal);
+			if (live.size === 0 || Date.now() >= deadline) return;
+			await Bun.sleep(HOLDER_POLL_MS);
+		}
 	};
-
-	if (watched.length > 0) {
-		signal("SIGTERM");
-		await settle(HOLDER_TERM_GRACE_MS);
-		// SIGTERM reached every member of each group, scanned or not. Once no
-		// scanned member runs, its group id may already name another group.
-		if (watched.some(alive)) {
-			signal("SIGKILL");
-			await settle(HOLDER_KILL_GRACE_MS);
+	if (tracked.size > 0) {
+		signalAll("SIGTERM", live.values());
+		await settle("SIGTERM", HOLDER_TERM_GRACE_MS);
+		if (live.size > 0) {
+			signalAll("SIGKILL", live.values());
+			await settle("SIGKILL", HOLDER_KILL_GRACE_MS);
 		}
 	}
 	return {
 		groups: [...groups.keys()],
-		processes: [...singles.keys()],
-		survivors: watched.filter(alive).map((row) => row.pid),
+		processes: [...tracked.values()].filter((row) => !inGroup(row)).map((row) => row.pid),
+		survivors: [...live.keys()],
 		...(unlisted === undefined ? {} : { unlisted }),
+		fallback,
 	};
 }
 
@@ -605,6 +808,16 @@ export default function secretsdOmpExtension(pi: ExtensionAPI) {
 			}
 			const anchor = getAnchor();
 			if (!anchor) throw new Error("secretsd anchor unavailable");
+			// The human-tier names a later re-key needs, read now too: a key
+			// removed from the catalog before the switch still counts then.
+			if (isOwner) {
+				void humanTierGate
+					.humanKeys()
+					.then((listed) => {
+						if (!("error" in listed)) for (const name of listed) anchor.holders.humanKeys.add(name);
+					})
+					.catch(() => undefined);
+			}
 			await ensureRegistered(anchor);
 		} catch (err) {
 			// Broker down (or runtime dir unavailable) must not block the
@@ -673,9 +886,15 @@ export default function secretsdOmpExtension(pi: ExtensionAPI) {
 			// Broker down must not block the session switch; the next request
 			// (secrets_request or a bash spawn) reports why.
 		}
+		// Every token file this tree gave up, so this stop also finds a holder
+		// an earlier one missed. Each stop waits for the one before it.
+		const ledger = previous.holders;
+		ledger.retired.add(previous.state.tokenFile);
+		const stopping = ledger.stop.then(() => stopRetiredHolders(ledger, next.state.tokenFile));
+		ledger.stop = stopping.catch(() => undefined);
 		let stop: HolderStop;
 		try {
-			stop = await stopRetiredHolders(previous.state.tokenFile);
+			stop = await stopping;
 		} catch (error) {
 			ctx.ui?.notify(
 				`secretsd: could not look for processes that still hold keys the previous session's grants released (${String(error)}); an MCP server that session started may still answer from them`,
@@ -683,22 +902,28 @@ export default function secretsdOmpExtension(pi: ExtensionAPI) {
 			);
 			return;
 		}
-		const stopped = [...stop.groups.map((pgid) => `group ${pgid}`), ...stop.processes.map((pid) => `pid ${pid}`)];
+		const signalled = [...stop.groups.map((pgid) => `group ${pgid}`), ...stop.processes.map((pid) => `pid ${pid}`)];
+		const outcome =
+			stop.survivors.length > 0
+				? `pid ${stop.survivors.join(", ")} still ran after SIGKILL and may still hold the previous session's keys`
+				: "each has ended";
+		if (stop.fallback) {
+			ctx.ui?.notify(
+				`secretsd: \`secrets list\` failed (${stop.unlisted}) and no earlier list named a human-tier key, so every process this omp started under the previous session's identity was signalled: ${signalled.join(", ") || "none"}${signalled.length > 0 ? `; ${outcome}` : ""}`,
+				"warning",
+			);
+			return;
+		}
 		if (stop.unlisted !== undefined) {
 			ctx.ui?.notify(
-				`secretsd: \`secrets list\` named no human-tier keys (${stop.unlisted}), so every process started under the previous session's identity was stopped: ${stopped.join(", ") || "none"}`,
+				`secretsd: \`secrets list\` failed (${stop.unlisted}); the stop used the human-tier names an earlier list in this process gave`,
 				"warning",
-			);
-		} else if (stopped.length > 0) {
-			ctx.ui?.notify(
-				`secretsd: stopped ${stopped.join(", ")}, which held human-tier keys the previous session's grants released. omp starts its MCP servers again under this session, which needs its own grant for each such key.`,
-				"info",
 			);
 		}
-		if (stop.survivors.length > 0) {
+		if (signalled.length > 0) {
 			ctx.ui?.notify(
-				`secretsd: pid ${stop.survivors.join(", ")} still ran after SIGKILL and may still hold the previous session's keys`,
-				"warning",
+				`secretsd: signalled ${signalled.join(", ")}, which held human-tier keys the previous session's grants released; ${outcome}. omp starts its MCP servers again under this session, which needs its own grant for each such key.`,
+				stop.survivors.length > 0 ? "warning" : "info",
 			);
 		}
 	};

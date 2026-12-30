@@ -404,17 +404,23 @@ request → pending → decrypting → granted ──(session end | lock | its o
 - Retirement aborts in-flight requests, unlinks the token file, then sends
   `UNREGISTER` for the anchor's exact name. Owner shutdown uses one
   one-second deadline for the handshake and command.
-- A grant cannot take back a value a process already read. So when the omp
-  owner's session ID changes (`/new`, `/resume`, `/fork`), the extension
-  registers the next identity, then stops each process whose environment
-  names the retired token file and holds a variable named like a human-tier
-  key (`secrets list`), with its process group when that group's leader is
-  also one of them. SIGTERM, then SIGKILL after one second. If `secrets list`
-  fails, every process naming the retired token file stops. omp starts a
-  stopped MCP server again under the next identity, and that start needs the
-  next session's own grant. Processes holding only agent-tier keys keep
-  running. This needs `/proc`; elsewhere the extension warns that nothing was
-  stopped. `secrets lock` does not stop holders.
+- A grant cannot take back a value a process already read. So in omp on
+  Linux, when the owner's session ID changes (`/new`, `/resume`, `/fork`),
+  the extension registers the next identity, then signals the processes that
+  may hold a human-tier key from a retired identity. It looks only at
+  processes omp started: its descendants, and any process whose environment
+  names a token file this tree gave up. Among those, a holder has a variable
+  named like a human-tier key (every name a `secrets list` in that omp
+  process reported), or is a descendant whose environment it cannot read. If
+  no list ever named a key, every descendant naming a retired token file is a
+  holder. A holder in a process group the tree made (an MCP stdio server's)
+  stops with the whole group, never omp's own group; any other holder stops
+  with its descendants. SIGTERM, then SIGKILL after one second to whatever is
+  left, including processes forked meanwhile. Each re-key waits for the stop
+  before it. omp starts a stopped MCP server again under the next identity,
+  and that start needs the next session's own grant. Processes holding only
+  agent-tier keys keep running. Without `/proc` nothing stops and the
+  extension warns. `secrets lock` does not stop holders.
 - `/restart` replaces the omp image in the same PID, leaving the registered
   holder alive. If shutdown gets no reply within one second and the broker
   never applies `UNREGISTER`, processes in that tree that read the old token

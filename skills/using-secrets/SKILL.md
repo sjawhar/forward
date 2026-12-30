@@ -95,9 +95,10 @@ are:
 - **The daemon restarted.** It lost every registration and grant with it. Retry the command
   **once** — the plugin re-registers automatically — and expect one fresh touch.
 - **The session ended, or was replaced** (`/new`, `/resume`, `/fork` or an equivalent
-  session switch). Each session has its own grants; a new one starts with none. In omp
-  the switch also stops every MCP server or other process that holds a human-tier key
-  from the previous session; omp starts it again, and that start needs a fresh touch.
+  session switch). Each session has its own grants; a new one starts with none. In omp on
+  Linux the switch also stops each MCP server or other process omp started that may hold a
+  human-tier key from the previous session; omp starts it again, and that start needs a
+  fresh touch. `secrets lock` does not stop such processes.
 - **`secrets lock` ran.** It wipes every grant on the daemon, for every session, on purpose.
 - **The key's backing file was edited or rotated.** The daemon invalidates a grant the moment
   the ciphertext it decrypted changes; the next request needs a fresh touch.
