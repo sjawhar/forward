@@ -479,16 +479,24 @@ request → pending → decrypting → granted ──(session end | lock | its o
     file is read again before each look judges what runs under it, and the
     parent of each process it ends is read again after each listing of its
     children: when that parent changed, a child the process starts after
-    that counts by the parent it has then. A record that changes keeps what
-    it showed before for each process the stop found under one. A child the
-    walk down lists counts only if its parent's start, read again after the
-    child's, is unchanged, since a parent that ended leaves its pid to a
-    later process.
+    that counts by the parent it has then, found among the processes that
+    look read and recorded before what the listing showed; a process gone by
+    that read keeps the parent the look read it under. A record that changes
+    keeps what it showed before for each process the stop found under one. A
+    child the walk down lists counts if its row names as its parent a
+    process the walk read whose start, read again after the child's, is
+    unchanged, since a parent that ended leaves its pid to a later process.
+    A subreaper above adopts the children of a process that exits, so a
+    child whose parent ended is read again, and counts if a process the walk
+    read, still running, is its parent by then.
   - A read of a process's environment with no bytes, which a process shows
     for a moment while it execs or exits, says nothing of it and changes no
-    record; the walk up and the read just before a signal read again, as
-    after a failed read. A process with an empty environment shows no bytes
-    at each read, so the stop never signals it, and the notice names it.
+    record. The first look reads it up to three times in all, 100 ms apart; a
+    process read once stays so, for a later look to read again; the walk up
+    and the read just before a signal read again, as after a failed read. A
+    process with an empty environment shows no bytes at each read: the first
+    look finds no key in it, and the stop never signals it later, and the
+    notice names it.
   - A read of `/proc` that fails without saying the process is gone or
     cannot be read by this uid (out of file descriptors, for example) is
     tried three times, 100 ms apart. The reads of the environment and
