@@ -457,12 +457,13 @@ export type HolderLedger = {
 /// again: read once, under a process it stopped or naming a retired token
 /// file, as it returned (and, read then, neither ended nor naming a token
 /// file not retired), or unreadable just before their signal, or read there
-/// with no bytes at each try, or new in a listing with no bytes at each read
-/// until a read as it returned named a retired token file. `unlisted` is why
-/// the names it used may be incomplete: the latest `secrets list` failed, or
-/// no list named a key and the one session start began failed or did not
-/// finish. `fallback` says no human-tier name was known then, so every
-/// descendant naming a retired token file counted as a holder.
+/// with no bytes at each try, or new in a listing, with no bytes at the last
+/// read of it in each look, until a read as it returned named a retired token
+/// file. `unlisted` is why the names it used may be incomplete: the latest
+/// `secrets list` failed, or no list named a key and the one session start
+/// began failed or did not finish. `fallback` says no human-tier name was
+/// known then, so every descendant naming a retired token file counted as a
+/// holder.
 export type HolderStop = { processes: number[]; survivors: number[]; unresolved: number[]; unlisted?: string; fallback: boolean };
 
 export function newHolderLedger(): HolderLedger {
@@ -1259,10 +1260,11 @@ export async function stopRetiredHolders(ledger: HolderLedger, retired: Readonly
 			}
 		})
 		.map(({ row }) => row.pid);
-	// Each process new in a listing whose reads had no bytes, as while it
-	// execs, and that still waits for a listing, if a read now, between two
-	// reads of its start, names a retired token file. No earlier read tied a
-	// retired token file to it, so one that fails names nothing.
+	// Each process new in a listing that still waits for a listing, as the
+	// last read of it in each look had no bytes (as while it execs), if a read
+	// now, between two reads of its start, names a retired token file. No
+	// earlier read tied a retired token file to it, so one that fails names
+	// nothing.
 	const caught = [...blank.keys()].filter((pid) => {
 		try {
 			const start = readRowNow(pid)?.start;

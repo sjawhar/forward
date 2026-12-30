@@ -3597,7 +3597,7 @@ test.each([
 	["one whose pid a later process holds as the stop reads it is not named", tableHolder, tableHolder, "reused", false],
 	["one whose pid names a process only between the stop's two reads of its start is not named", tableHolder, tableHolder, "between", false],
 	["one whose read fails, as the stop reads it, without saying the process is gone or cannot be read is not named", tableHolder, tableHolder, "error", false],
-] as const)("a process new in the extra look's listing of /proc whose reads there return no bytes, as while it execs, is read as the stop returns: %s", async (_case, glanced, exec, race, named) => {
+] as const)("a process new in the extra look's listing of /proc whose last read there returns no bytes, as while it execs, is read as the stop returns: %s", async (_case, glanced, exec, race, named) => {
 	// The first look after the holder's signal passes the grace with a
 	// process read once, so an extra look follows. Its listing shows a new
 	// process outside omp's tree. Its glance reads as `glanced`; each read
