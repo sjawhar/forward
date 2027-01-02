@@ -7,7 +7,7 @@ description: "Use BEFORE running any command that needs an API key, token, passw
 
 If this skill disagrees with the code, a command's output or its `--help`, follow those and say which line of this skill is wrong.
 
-A credential a service or app uses is a resource declared in infrastructure code, minted from a seed credential a person created. Never mint a downstream credential by hand — not by curling a provider API with an admin token, and not by requesting a one-off broker secret to do it. Revert any credential minted out of band.
+A credential a service or app uses is a resource declared in infrastructure code, minted from a seed credential a person created. Never create a long-lived downstream credential by hand. To revert or repair a grant, request the admin login through `agent-secrets` with a reason and make the call yourself. Revert any credential minted out of band.
 
 ## In an agent session the Legion credential broker serves
 
