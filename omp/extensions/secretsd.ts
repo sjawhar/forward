@@ -734,8 +734,9 @@ export function signalSame(row: ProcessRow, signal: NodeJS.Signals): boolean {
 /// of omp's own helper processes (its name begins `omp `, such as omp's
 /// daemon, `omp daemon`), which keeps the environment of the session that
 /// started it, so names that session's token file, and serves every session:
-/// what runs under one stops only for what it shows itself, up to a process
-/// the stop ends, and a group one leads is not a holder's group. Within that
+/// that token file, also one still in use, does not count for what runs
+/// under it, which stops only for what it shows itself, up to a process the
+/// stop ends; and a group one leads is not a holder's group. Within that
 /// scope a holder is a process with a variable named after a human-tier key
 /// (every name a `secrets list` in this process reported, so a key removed
 /// from the catalog since still counts). A process whose environment cannot
@@ -993,8 +994,12 @@ export async function stopRetiredHolders(ledger: HolderLedger, retired: Readonly
 	// of its identity: one that names a token file not retired puts `row` in
 	// `foreign`; a later one that names a retired token file, or none, moves
 	// it to `changed`, once each process the record shows under one the stop
-	// must not touch is in `spared`.
+	// must not touch is in `spared`. A helper's shows none: it keeps the
+	// environment of the session that started it, which may still be in use,
+	// and serves every session, so what it names says nothing of what runs
+	// under it.
 	const note = (row: ProcessRow, environ: string[]) => {
+		if (row.helper) return;
 		const key = keyOf(row);
 		const marker = markerOf(environ);
 		if (marker !== undefined && !retired.has(marker)) foreign.add(key);

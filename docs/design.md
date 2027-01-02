@@ -498,10 +498,11 @@ request → pending → decrypting → granted ──(session end | lock | its o
     begins `omp ` (the rule the omp walk above uses), such as omp's daemon
     (`omp daemon`). The daemon keeps the environment of the session that
     started it, so it names that session's token file, and it serves every
-    session. A process under a helper stops only for what it shows itself
-    unless a process the stop ends runs between them: a holder under omp's
-    daemon stops with its descendants. A group a helper leads is not a
-    holder's group.
+    session. That token file, also one still in use, does not count for
+    what runs under the helper. A process under a helper stops only for
+    what it shows itself unless a process the stop ends runs between them:
+    a holder under omp's daemon stops with its descendants. A group a
+    helper leads is not a holder's group.
   - Each holder stops with its descendants. A holder in a process group the
     tree made (an MCP stdio server's) also stops each process of that group
     in the scope, so a wrapper that started it ends too. Processes that hold

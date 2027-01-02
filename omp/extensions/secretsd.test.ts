@@ -3905,13 +3905,17 @@ test.each([
 	expect([stop.unresolved, stop.hidden]).toEqual([[], []]);
 });
 
-test("a holder under one of omp's helpers stops with what runs under it", async () => {
+test.each([
+	["names the retired token file", tableHolder],
+	["names the token file of a session still in use", ["HUMAN_FIXTURE_KEY=synthetic", "SECRETSD_SESSION_TOKEN_FILE=/fixture/foreign"]],
+] as const)("a holder under one of omp's helpers stops with what runs under it: a helper that %s", async (_case, env) => {
 	// omp's daemon runs a holder of the retired identity, which runs a
 	// process that holds no key. A helper keeps the stop only from what runs
-	// under it up to a process the stop ends.
+	// under it up to a process the stop ends. The daemon keeps the
+	// environment of the session that started it, which may still be in use.
 	const [helper, holder, child] = [17_033_001, 17_033_002, 17_033_003];
 	const table = new Map<number, TableProcess>([
-		[helper, { parent: process.pid, env: tableHolder, name: "omp daemon" }],
+		[helper, { parent: process.pid, env: [...env], name: "omp daemon" }],
 		[holder, { parent: helper, env: tableHolder }],
 		[child, { parent: holder, env: ["SECRETSD_SESSION_TOKEN_FILE=/fixture/retired"] }],
 	]);
