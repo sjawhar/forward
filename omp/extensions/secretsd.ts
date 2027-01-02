@@ -430,7 +430,12 @@ export const holderTimeouts = { listMs: 5_000, handlerMs: 25_000 };
 
 /// One process as `/proc/<pid>/stat` describes it. `start` (clock ticks after
 /// boot) tells the process that was read from a later one that reuses its pid.
-export type ProcessRow = { pid: number; ppid: number; pgid: number; sid: number; start: string };
+/// `helper` says its name, the name field of that read, begins `omp `: one of
+/// omp's own helper processes, which name themselves (`omp daemon`, the
+/// launch broker's `omp daemon brok`, `omp lsp mux`, `omp tiny <model>`).
+/// It is the rule of `containment::omp::name_kind`, at whose helpers
+/// secretsd's walk up to a caller's omp stops.
+export type ProcessRow = { pid: number; ppid: number; pgid: number; sid: number; start: string; helper: boolean };
 
 /// What every anchor of one tree shares across its re-keys (a re-key copies
 /// the reference): each token file it gave up, every human-tier name a
@@ -455,16 +460,23 @@ export type HolderLedger = {
 /// before and could not read again just before a later signal; `unresolved`
 /// are pids of processes it never signalled because it could not read them
 /// again: read once, under a process it stopped or naming a retired token
-/// file, as it returned (and, read then, neither ended nor naming a token
-/// file not retired), or unreadable just before their signal, or read there
-/// with no bytes at each try, or new in a listing, with no bytes at the last
-/// read of it in each look, until a read as it returned named a retired token
-/// file. `unlisted` is why the names it used may be incomplete: the latest
-/// `secrets list` failed, or no list named a key and the one session start
-/// began failed or did not finish. `fallback` says no human-tier name was
-/// known then, so every descendant naming a retired token file counted as a
-/// holder.
-export type HolderStop = { processes: number[]; survivors: number[]; unresolved: number[]; unlisted?: string; fallback: boolean };
+/// file, as it returned (unless a read then finds it ended, naming a token
+/// file not retired, or, if it ran under no process the stop ended, showing
+/// no holder's evidence: a human-tier key, or in the fallback a retired token
+/// file), or unreadable just before their signal, or read there with no bytes
+/// at each try, or new in a listing, with no bytes at the last read of it in
+/// each look, until a read as it returned named a retired token file and
+/// showed a holder's evidence. `hidden` are pids of processes of this uid
+/// that hide their environment, so the stop could not tell whether they hold
+/// a key, and that it did not signal: each of omp's descendants that runs
+/// under no process naming a token file not retired, and each new process
+/// whose first read named a retired token file. A process outside omp's tree
+/// that hides its environment is not seen at all. `unlisted` is why the
+/// names it used may be incomplete: the latest `secrets list` failed, or no
+/// list named a key and the one session start began failed or did not
+/// finish. `fallback` says no human-tier name was known then, so every
+/// descendant naming a retired token file counted as a holder.
+export type HolderStop = { processes: number[]; survivors: number[]; unresolved: number[]; hidden: number[]; unlisted?: string; fallback: boolean };
 
 export function newHolderLedger(): HolderLedger {
 	return { retired: new Set(), humanKeys: new Set(), listing: Promise.resolve(), latest: Promise.resolve(), queue: Promise.resolve() };
@@ -473,9 +485,11 @@ export function newHolderLedger(): HolderLedger {
 /// `/proc/<pid>/stat` as a row; a zombie is none.
 function parseRow(pid: number, stat: string): ProcessRow | undefined {
 	// The command name in parentheses may hold spaces and parentheses.
-	const fields = stat.slice(stat.lastIndexOf(") ") + 2).split(" ");
+	const close = stat.lastIndexOf(") ");
+	const fields = stat.slice(close + 2).split(" ");
 	if (fields[0] === "Z" || fields[0] === "X") return undefined;
-	return { pid, ppid: Number(fields[1]), pgid: Number(fields[2]), sid: Number(fields[3]), start: fields[19] };
+	const helper = stat.slice(stat.indexOf("(") + 1, close).startsWith("omp ");
+	return { pid, ppid: Number(fields[1]), pgid: Number(fields[2]), sid: Number(fields[3]), start: fields[19], helper };
 }
 
 /// What a failed read of `/proc` says: the process is gone (ENOENT, ESRCH),
@@ -615,7 +629,8 @@ function markerOf(environ: string[]): string | undefined {
 
 /// `pid`'s initial environment, or none when it cannot be read; `empty` when
 /// the read returned no bytes, as while the process execs or exits. Only a
-/// first look: nothing ties it to a row yet.
+/// first look: nothing ties it to a row yet. A process outside omp's tree that
+/// hides its environment so shows no token file, and the stop never sees it.
 async function glance(pid: number): Promise<string[] | "empty"> {
 	return procRead(() => readFile(`/proc/${pid}/environ`, "utf8")).then(
 		(text): string[] | "empty" => (text === "" ? "empty" : text.split("\0")),
@@ -662,17 +677,6 @@ function readEnvironNow(pid: number): string[] | "gone" | "unreadable" | "empty"
 	}
 }
 
-/// `realUid`, read synchronously for the same reason.
-function realUidNow(pid: number): number | undefined {
-	try {
-		const match = /^Uid:\s+(\d+)/m.exec(readFileSync(`/proc/${pid}/status`, "utf8"));
-		return match ? Number(match[1]) : undefined;
-	} catch (error) {
-		if (procError(error) === "gone") return undefined;
-		throw error;
-	}
-}
-
 /// Signals `row`'s process if its pid still names it. A pid reused after the
 /// scan names another process, which is left alone. Linux still lets the pid
 /// be reused between this check and the signal: a window of microseconds that
@@ -701,10 +705,18 @@ export function signalSame(row: ProcessRow, signal: NodeJS.Signals): boolean {
 /// answered that the secrets plugin detects the session switch and revokes its
 /// grants, with no change to omp
 /// (dispatch://INFRA-9191/ask/411b032c-3c4f-4a8e-8cd2-a96206cf718e). A held
-/// value cannot be revoked, so the process holding it stops. omp starts an MCP
-/// stdio server it ran again once its process exits, with this process's
-/// environment, which by then names the next token file, so its
-/// `secrets KEY -- server` needs the new session's own grant.
+/// value cannot be revoked, so the process holding it stops. An MCP stdio
+/// server that omp starts again with this process's environment, which by
+/// then names the next token file, needs the new session's own grant for its
+/// `secrets KEY -- server`. An omp whose MCP manager runs each server itself
+/// (v18, such as 8f4e9c8e) does so at once when the server's transport
+/// closes. omp 19.9's MCP host does not: its units never restart
+/// (`restart: "no"`), and the next request starts the server again from the
+/// spec the host stored, which names the retired token file, so its `secrets`
+/// call fails and no key leaks. The session moves to a server under the next
+/// token file only when it reconnects (a tool call that fails before its
+/// request is sent, a lost link, or `/mcp reconnect`), which builds the spec
+/// from this process's environment again.
 ///
 /// The scope is processes this omp started: its descendants, and any process
 /// whose initial environment names a token file in `retired`. Only this tree
@@ -715,11 +727,19 @@ export function signalSame(row: ProcessRow, signal: NodeJS.Signals): boolean {
 /// process naming a token file not in `retired` (the one this tree uses now,
 /// a nested omp's, or one a later re-key retires while this stop runs) is
 /// never signalled; a process under one stops only for what it shows itself,
-/// never as a process under a stopping one or in a holder's group. Within
-/// that scope a holder is a process with a variable named after a human-tier
-/// key (every name a `secrets list` in this process reported, so a key
-/// removed from the catalog since still counts), or a descendant of this uid
-/// whose environment cannot be read, since nothing shows it holds no key.
+/// never as a process under a stopping one or in a holder's group. Nor is one
+/// of omp's own helper processes (its name begins `omp `, such as omp's
+/// daemon, `omp daemon`), which keeps the environment of the session that
+/// started it, so names that session's token file, and serves every session:
+/// what runs under one stops only for what it shows itself, and a group one
+/// leads is not a holder's group. Within that scope a holder is a process
+/// with a variable named after a human-tier key (every name a `secrets list`
+/// in this process reported, so a key removed from the catalog since still
+/// counts). A process whose environment cannot be read (one that made itself
+/// non-dumpable, such as `sudo`, `forward port` or gpg-agent) shows nothing:
+/// it stops under a stopping process or with a holder's group; otherwise, if
+/// it is a descendant of this uid that runs under no process naming a token
+/// file not retired, the stop reports it in `hidden` and does not signal it.
 ///
 /// The stop waits up to `holderTimeouts.listMs` for the list owner session
 /// start began. When every list succeeded and none named a human-tier key, it
@@ -737,19 +757,21 @@ export function signalSame(row: ProcessRow, signal: NodeJS.Signals): boolean {
 /// goes to one process: a group signal would also reach a member the stop
 /// cannot see, such as another omp's process that left the tree. SIGTERM
 /// first; SIGKILL after `HOLDER_TERM_GRACE_MS` to whatever of that is left,
-/// as omp's own MCP transport closes a server. omp starts a stopped MCP server
-/// again at once, with the token file of the identity in use then, so the
-/// stop signals only once the latest re-key's broker steps, which register
-/// that identity, are done. That wait can be long, so after it the stop reads
-/// each process again just before its own signal: first the processes above
-/// it, from the parent it has then, each checked once read to be the parent
-/// of the process below it still; then, synchronously, the process itself,
-/// so one that changed identity meanwhile is judged as it is now. The stop
-/// does nothing else between those last reads and the signal, though the
-/// process may still run between them. It leaves out each one that names a
-/// token file not retired by then, or runs under one and shows no holder's
-/// evidence itself. The stop records, from its latest checked read of each,
-/// which processes name such a token file, and the parent it reads each
+/// as omp's own MCP transport closes a server. The stop signals only once the
+/// latest re-key's broker steps, which register the identity in use then, are
+/// done: an MCP server that omp starts again after the stop (at once in an
+/// older omp, on a reconnect that can follow at once in omp 19.9) presents
+/// that identity's token file to `secrets`, which needs it registered then.
+/// That wait can be long, so after it the stop reads each process again just
+/// before its own signal: first the processes above it, from the parent it
+/// has then, each checked once read to be the parent of the process below it
+/// still; then, synchronously, the process itself, so one that changed
+/// identity meanwhile is judged as it is now. The stop does nothing else
+/// between those last reads and the signal, though the process may still run
+/// between them. It leaves out each one that names a token file not retired
+/// by then, or runs under one and shows no holder's evidence itself. The stop
+/// records, from its latest checked read of each, which processes name such a
+/// token file, and the parent it reads each
 /// process under. A process whose recorded parent names one, or is recorded
 /// so in turn, counts as under one; so does each process the walk finds
 /// under one, and each process it found so stays so until it ends, also
@@ -784,24 +806,31 @@ export function signalSame(row: ProcessRow, signal: NodeJS.Signals): boolean {
 /// only a checked read ties a retired token file to it. One still waiting
 /// for a listing as the stop returns, such as one new in the last look, is
 /// read then, between two reads of its start, and reported if it names a
-/// retired token file. A process read once stays so, for a later look to
-/// read again; the walk up and the read just before a signal read again, as
-/// after a failed read. A process read once with an empty environment shows
-/// no bytes at each read: the stop never signals it, and reports it.
+/// retired token file and shows a holder's evidence. A process read once
+/// stays so, for a later look to read again; the walk up and the read just
+/// before a signal read again, as after a failed read. A process read once
+/// with an empty environment shows no bytes at each read: the stop never
+/// signals it, and reports it.
 ///
 /// The first look reads each process the listing of `/proc` or the walk down
 /// omp's tree shows: the two run at once, so a process may show in only one.
 /// From it the stop takes each holder and each process of a group a holder's
 /// server made. While it waits it looks again, every `HOLDER_POLL_MS`, and
-/// adds each process under a stopping one and each new process naming a
-/// retired token file. It reads each such process in two looks before it
-/// takes it, since between fork and exec a child still shows its parent's
-/// environment; the second read finds it by pid and start wherever it runs by
-/// then. There a human-tier key takes it also without the token file, if the
-/// first read named a retired one; under a process naming a token file not
-/// retired, only a holder's evidence takes it. Past the grace it looks once
-/// more, and reports each process it read only once, unless a synchronous
-/// read as it returns finds it ended or naming a token file not retired.
+/// adds each process under a stopping one, and each new process whose first
+/// read names a retired token file and whose second shows a holder's
+/// evidence: a human-tier key, or in the fallback a retired token file. It
+/// reads each such process in two looks before it takes it, since between
+/// fork and exec a child still shows its parent's environment; the second
+/// read finds it by pid and start wherever it runs by then. A new process
+/// that names a retired token file and no key, such as a build that a
+/// language server or an agent shell of the retired session starts, holds
+/// only what its parent gave it, and the stop judges that parent itself; a
+/// child a holder forks without exec keeps the holder's key. Under a process
+/// naming a token file not retired, only a holder's evidence takes a
+/// process. Past the grace it looks once more, and reports each process it
+/// read only once, unless a synchronous read as it returns finds it ended,
+/// naming a token file not retired, or, if it ran under no process the stop
+/// ends, showing no holder's evidence.
 ///
 /// A read of `/proc` that fails without saying the process is gone or cannot
 /// be read by this uid (out of file descriptors, say) is tried again, up to
@@ -819,9 +848,10 @@ export function signalSame(row: ProcessRow, signal: NodeJS.Signals): boolean {
 /// counts as under one naming a token file not retired starts after the stop
 /// last read that process's children (in a look, or just before its signal),
 /// and that the process's exit moves before the stop reads the child under
-/// it, is judged by the parent it has by then. A process that read a key can
-/// also copy it anywhere, so no stop takes a key back from a process that
-/// means to keep it.
+/// it, is judged by the parent it has by then. A process outside omp's tree
+/// that hides its environment shows no token file, so the stop never sees
+/// it. A process that read a key can also copy it anywhere, so no stop takes
+/// a key back from a process that means to keep it.
 ///
 /// It finds descendants through `/proc/<pid>/task/<tid>/children`
 /// (CONFIG_PROC_CHILDREN), and throws on a kernel without it. A child counts
@@ -848,7 +878,7 @@ export async function stopRetiredHolders(ledger: HolderLedger, retired: Readonly
 		ledger.listError ?? (startupSettled ? undefined : `the list session start began did not finish within ${holderTimeouts.listMs / 1000} s`);
 	const unlisted = "error" in listed ? listed.error : ledger.humanKeys.size === 0 ? startupFailure : undefined;
 	const fallback = unlisted !== undefined && ledger.humanKeys.size === 0;
-	if (unlisted === undefined && ledger.humanKeys.size === 0) return { processes: [], survivors: [], unresolved: [], fallback };
+	if (unlisted === undefined && ledger.humanKeys.size === 0) return { processes: [], survivors: [], unresolved: [], hidden: [], fallback };
 	// The first look at the processes comes after the lists, so it sees a
 	// holder that left omp's tree while they ran.
 	const own = await readRow(process.pid);
@@ -860,6 +890,9 @@ export async function stopRetiredHolders(ledger: HolderLedger, retired: Readonly
 		return marker !== undefined && retired.has(marker);
 	};
 	const holdsKey = (environ: string[]) => environ.some((entry) => ledger.humanKeys.has(entry.slice(0, Math.max(entry.indexOf("="), 0))));
+	// What a process shows itself that makes it a holder: a human-tier key;
+	// in the fallback, a retired token file.
+	const evidence = (environ: string[]) => holdsKey(environ) || (fallback && retiredMarker(environ));
 	// Each process whose latest read the stop checked named a token file not
 	// retired, by `${pid}:${start}`. A process can exec under another
 	// identity, so a later read that names a retired token file, or none,
@@ -876,9 +909,19 @@ export async function stopRetiredHolders(ledger: HolderLedger, retired: Readonly
 	// The parent the stop last read each process under, both by
 	// `${pid}:${start}`.
 	const parentOf = new Map<string, string>();
+	// Each of omp's own helper processes the stop read, by `${pid}:${start}`.
+	// The stop never signals one: omp's daemon keeps the environment of the
+	// session that started it and serves every session. What runs under one
+	// counts as under one in `foreign`.
+	const helpers = new Set<string>();
+	// Records `row` in `helpers` if it is a helper; returns whether it is.
+	const helperRow = (row: ProcessRow) => {
+		if (row.helper) helpers.add(keyOf(row));
+		return row.helper;
+	};
 	// Whether `key` keeps the stop from a child it starts, by its own record:
-	// it is in `foreign`, or in `spared` and not in `changed`.
-	const shields = (key: string) => foreign.has(key) || (spared.has(key) && !changed.has(key));
+	// it is in `helpers` or `foreign`, or in `spared` and not in `changed`.
+	const shields = (key: string) => helpers.has(key) || foreign.has(key) || (spared.has(key) && !changed.has(key));
 	// Whether a parent the stop read `key` under, or one above it in turn,
 	// `shields` it. A pid reused between two reads could close a loop of
 	// parents, so each counts once.
@@ -900,6 +943,7 @@ export async function stopRetiredHolders(ledger: HolderLedger, retired: Readonly
 	const observe = (rows: ReadonlyMap<number, ProcessRow>, tops: ReadonlyMap<number, ProcessRow>) => {
 		for (const row of rows.values()) {
 			const parent = rows.get(row.ppid) ?? tops.get(row.ppid);
+			if (parent) helperRow(parent);
 			const [key, before, after] = [keyOf(row), parentOf.get(keyOf(row)), parent && keyOf(parent)];
 			if (before === after) continue;
 			if (before !== undefined) for (const recorded of parentOf.keys()) if (recordedUnder(recorded)) spared.add(recorded);
@@ -933,6 +977,12 @@ export async function stopRetiredHolders(ledger: HolderLedger, retired: Readonly
 	// Processes in scope, and the holders.
 	const scope = new Map<number, ProcessRow>();
 	const holders: ProcessRow[] = [];
+	// Each process of this uid that hides its environment, by
+	// `${pid}:${start}`, which the stop reports unless it signals it or the
+	// process runs under one naming a token file not retired.
+	const hidden = new Map<string, ProcessRow>();
+	// The pid of each of omp's helpers the first look read.
+	const helperPids = new Set<number>();
 	// Each process a read of the first look found with no bytes, which a
 	// later round of that look reads again; the last round takes what it reads.
 	const rereads = new Set<number>();
@@ -947,6 +997,12 @@ export async function stopRetiredHolders(ledger: HolderLedger, retired: Readonly
 			row = await readRow(pid);
 			if (!row) return;
 		}
+		// One of omp's own helpers is never in scope, and no group it leads is
+		// a group a holder's server made.
+		if (helperRow(row)) {
+			helperPids.add(pid);
+			return;
+		}
 		const environ = await environOf(row);
 		if (environ === "gone") return;
 		// No bytes: the process execs or exits, and shows nothing yet.
@@ -954,10 +1010,12 @@ export async function stopRetiredHolders(ledger: HolderLedger, retired: Readonly
 			rereads.add(pid);
 			return;
 		}
+		// Nothing shows whether it holds a key: it stops under a stopping
+		// process or with a holder's group, and is reported otherwise.
 		if (environ === "unreadable") {
 			if (inTree && (await realUid(pid)) === uid && (await same(row))) {
 				scope.set(pid, row);
-				holders.push(row);
+				hidden.set(keyOf(row), row);
 			}
 			return;
 		}
@@ -984,7 +1042,13 @@ export async function stopRetiredHolders(ledger: HolderLedger, retired: Readonly
 	const groupOf = (row: ProcessRow) => `${row.pgid}:${row.sid}`;
 	const made = new Set(
 		holders
-			.filter((holder) => own !== undefined && holder.pgid !== own.pgid && (scope.has(holder.pgid) || (tree.has(holder.pid) && holder.sid !== own.sid)))
+			.filter(
+				(holder) =>
+					own !== undefined &&
+					holder.pgid !== own.pgid &&
+					!helperPids.has(holder.pgid) &&
+					(scope.has(holder.pgid) || (tree.has(holder.pid) && holder.sid !== own.sid)),
+			)
 			.map(groupOf),
 	);
 	// Every process the stop ends: each holder, each process in scope in a
@@ -1021,6 +1085,7 @@ export async function stopRetiredHolders(ledger: HolderLedger, retired: Readonly
 				const environ = above && (await environOf(above));
 				const again = above && (await readRow(below.pid));
 				if (!above || environ === "gone" || again?.start !== below.start || again.ppid !== above.pid) break;
+				helperRow(above);
 				if (shields(keyOf(above)) || shieldedAbove(keyOf(above))) {
 					spared.add(keyOf(row));
 					return true;
@@ -1037,18 +1102,25 @@ export async function stopRetiredHolders(ledger: HolderLedger, retired: Readonly
 	// Read for the first time, it waits for a later look if it ran under a
 	// process the stop ends or names a retired token file, and the listing of
 	// /proc skips its pid. Read in an earlier look, it is taken if it ran under
-	// a process the stop ends, names a retired token file, or holds a
-	// human-tier key (its first read then named one). One naming a token file
-	// not retired is never taken, and that read is not one of the two. A read
-	// with no bytes is not one of them either: the process waits for a later
-	// look, as one read once, if it ran under a process the stop ends or an
-	// earlier read named a retired token file. Otherwise only the glance named
-	// one, which nothing ties to this process, so the next listing reads it
-	// again as new.
+	// a process the stop ends, or shows a holder's evidence (its first read
+	// then named a retired token file). A retired token file alone does not
+	// take it: a language server or an agent shell of the retired session
+	// starts such processes all the time, and each holds what its parent gave
+	// it, which the stop judges in that parent. One of this uid that hides its
+	// environment by then is reported. One naming a token file not retired is
+	// never taken, and that read is not one of the two. A read with no bytes
+	// is not one of them either: the process waits for a later look, as one
+	// read once, if it ran under a process the stop ends or an earlier read
+	// named a retired token file. Otherwise only the glance named one, which
+	// nothing ties to this process, so the next listing reads it again as new.
 	const sight = async (row: ProcessRow, under: boolean): Promise<ProcessRow | undefined> => {
 		const key = keyOf(row);
 		const first = pending.get(key);
 		seen.add(row.pid);
+		if (helperRow(row)) {
+			pending.delete(key);
+			return undefined;
+		}
 		const environ = await environOf(row);
 		if (environ === "empty") {
 			if (first || under) pending.set(key, first ?? { row, look: looks, under });
@@ -1064,7 +1136,9 @@ export async function stopRetiredHolders(ledger: HolderLedger, retired: Readonly
 			if (under || named) pending.set(key, { row, look: looks, under });
 			return undefined;
 		}
-		return under || first.under || named || (Array.isArray(environ) && holdsKey(environ)) ? row : undefined;
+		if (under || first.under || (Array.isArray(environ) && evidence(environ))) return row;
+		if (environ === "unreadable" && (await realUid(row.pid)) === uid) hidden.set(key, row);
+		return undefined;
 	};
 	// What runs under `tops` that the stop takes now. A process under one it
 	// does not take is read too: `send` keeps it only for what it shows itself.
@@ -1098,6 +1172,7 @@ export async function stopRetiredHolders(ledger: HolderLedger, retired: Readonly
 				if (parents.has(latest.ppid) || latest.ppid <= 1 || latest.ppid === process.pid) return;
 				const parent = await readRow(latest.ppid);
 				if (!parent) return;
+				helperRow(parent);
 				if (latest === now) {
 					await environOf(parent);
 					const again = await readRow(top.pid);
@@ -1145,7 +1220,11 @@ export async function stopRetiredHolders(ledger: HolderLedger, retired: Readonly
 					const environ = readEnvironNow(row.pid);
 					// Whether that read was `row`'s, checked before the signal,
 					// after which the process may be gone.
-					const own = readRowNow(row.pid)?.start === row.start;
+					const now = readRowNow(row.pid);
+					const own = now?.start === row.start;
+					// One of omp's helpers: it may have named itself so since
+					// the stop took it.
+					if (own && now !== undefined) helperRow(now);
 					// No bytes: the process execs or exits, or has an empty
 					// environment. It is read again from the walk, as after a
 					// failed read; one gone by then is not taken.
@@ -1154,12 +1233,14 @@ export async function stopRetiredHolders(ledger: HolderLedger, retired: Readonly
 						return false;
 					}
 					const marker = Array.isArray(environ) ? markerOf(environ) : undefined;
-					// What it shows itself: a human-tier key; in the fallback, a
-					// retired token file; an unreadable environment, this uid.
-					const shows = Array.isArray(environ)
-						? holdsKey(environ) || (fallback && marker !== undefined)
-						: environ === "unreadable" && realUidNow(row.pid) === uid;
-					const takes = environ !== "gone" && (marker === undefined || retired.has(marker)) && (shows || (above === undefined ? undefined : !above));
+					// What it shows itself. An environment it cannot read shows
+					// nothing.
+					const shows = Array.isArray(environ) && evidence(environ);
+					const takes =
+						!helpers.has(keyOf(row)) &&
+						environ !== "gone" &&
+						(marker === undefined || retired.has(marker)) &&
+						(shows || (above === undefined ? undefined : !above));
 					if (takes && signalSame(row, signal)) signalled.add(row.pid);
 					// Recorded after the signal, so that the record's work adds
 					// nothing between the read and the signal: a process that
@@ -1180,8 +1261,8 @@ export async function stopRetiredHolders(ledger: HolderLedger, retired: Readonly
 		}
 	};
 	// Reads each tracked process again, and adds what runs under one now and
-	// each new process naming a retired token file, once two looks read it.
-	// Returns the added.
+	// each new process that names a retired token file and then shows a
+	// holder's evidence, once two looks read it. Returns the added.
 	const look = async () => {
 		looks++;
 		const next = new Map<number, ProcessRow>();
@@ -1246,38 +1327,59 @@ export async function stopRetiredHolders(ledger: HolderLedger, retired: Readonly
 		}
 	}
 	// Each process read only once, unless a read as the stop returns finds it
-	// ended or naming a token file not retired, which no look would take. The
-	// read and its start check are synchronous, so the stop judges each
+	// ended, naming a token file not retired, or, if it ran under no process
+	// the stop ends, showing no holder's evidence, which no look would take.
+	// The read and its start check are synchronous, so the stop judges each
 	// process as it was at one moment; one it cannot read is named.
 	const unresolved = [...pending.values()]
-		.filter(({ row }) => {
+		.filter((first) => {
 			try {
-				const environ = readEnvironNow(row.pid);
+				const environ = readEnvironNow(first.row.pid);
 				const marker = Array.isArray(environ) ? markerOf(environ) : undefined;
-				return environ !== "gone" && readRowNow(row.pid)?.start === row.start && (marker === undefined || retired.has(marker));
+				return (
+					environ !== "gone" &&
+					readRowNow(first.row.pid)?.start === first.row.start &&
+					(marker === undefined || retired.has(marker)) &&
+					(first.under || !Array.isArray(environ) || evidence(environ))
+				);
 			} catch {
 				return true;
 			}
 		})
-		.map(({ row }) => row.pid);
+		.map((first) => first.row.pid);
 	// Each process new in a listing that still waits for a listing, as the
 	// last read of it in each look had no bytes (as while it execs), if a read
-	// now, between two reads of its start, names a retired token file. No
-	// earlier read tied a retired token file to it, so one that fails names
-	// nothing.
+	// now, between two reads of its start, names a retired token file and
+	// shows a holder's evidence. No earlier read tied a retired token file to
+	// it, so one that fails names nothing.
 	const caught = [...blank.keys()].filter((pid) => {
 		try {
 			const start = readRowNow(pid)?.start;
 			const environ = readEnvironNow(pid);
-			return start !== undefined && Array.isArray(environ) && retiredMarker(environ) && readRowNow(pid)?.start === start;
+			return start !== undefined && Array.isArray(environ) && retiredMarker(environ) && evidence(environ) && readRowNow(pid)?.start === start;
 		} catch {
 			return false;
 		}
 	});
+	// Each process that hides its environment, which the stop neither
+	// signalled nor named above, if it still runs and, as the record shows,
+	// runs under no process naming a token file not retired.
+	const reported = new Set([...unresolved, ...caught, ...unread]);
+	const concealed = [...hidden.values()]
+		.filter((row) => {
+			if (signalled.has(row.pid) || reported.has(row.pid) || recordedUnder(keyOf(row))) return false;
+			try {
+				return readRowNow(row.pid)?.start === row.start;
+			} catch {
+				return true;
+			}
+		})
+		.map((row) => row.pid);
 	return {
 		processes: [...signalled],
 		survivors: [...live.keys()],
 		unresolved: [...unresolved, ...caught, ...unread],
+		hidden: concealed,
 		...(unlisted === undefined ? {} : { unlisted }),
 		fallback,
 	};
@@ -1435,8 +1537,9 @@ export default function secretsdOmpExtension(pi: ExtensionAPI) {
 					// Best effort when the daemon is unreachable.
 				}
 			}
-			// Register `next` before any holder stops: omp starts a stopped MCP
-			// server again at once, and its `secrets` call presents `next`'s token.
+			// Register `next` before any holder stops: an MCP server that omp
+			// starts again after the stop (at once in an older omp, on a
+			// reconnect in omp 19.9) presents `next`'s token.
 			try {
 				await ensureRegistered(next);
 			} catch {
@@ -1468,7 +1571,7 @@ export default function secretsdOmpExtension(pi: ExtensionAPI) {
 		}
 		if (stop.fallback) {
 			ctx.ui?.notify(
-				`secretsd: no \`secrets list\` named a human-tier key and a list failed (${stop.unlisted}), so the stop treated each process this omp started under a retired identity as a holder, as it does each of omp's processes whose environment it cannot read`,
+				`secretsd: no \`secrets list\` named a human-tier key and a list failed (${stop.unlisted}), so the stop treated each process this omp started under a retired identity as a holder`,
 				"warning",
 			);
 		} else if (stop.unlisted !== undefined) {
@@ -1478,22 +1581,31 @@ export default function secretsdOmpExtension(pi: ExtensionAPI) {
 			);
 		}
 		const signalled = stop.processes.map((pid) => `pid ${pid}`);
-		if (signalled.length === 0 && stop.survivors.length === 0 && stop.unresolved.length === 0) return;
-		const what =
-			signalled.length > 0
-				? `signalled ${signalled.join(", ")}: processes that may hold human-tier keys the previous session's grants released, the processes under them, and the processes of their MCP servers' groups; `
-				: "";
-		const outcome =
-			stop.survivors.length > 0
-				? `pid ${stop.survivors.join(", ")} still runs and may still hold the previous session's keys`
-				: "each process the stop meant to end has ended";
-		const unread =
-			stop.unresolved.length > 0
-				? `; pid ${stop.unresolved.join(", ")} may hold them too: the stop could not read it again before its signal or before it ended, so did not signal it`
-				: "";
+		if (signalled.length === 0 && stop.survivors.length === 0 && stop.unresolved.length === 0 && stop.hidden.length === 0) return;
+		const keys = "human-tier keys the previous session's grants released";
+		const clauses: string[] = [];
+		if (signalled.length > 0) {
+			clauses.push(
+				`signalled ${signalled.join(", ")}: processes that may hold ${keys}, the processes under them, and the processes of their MCP servers' groups`,
+			);
+		}
+		// Only what the stop signalled: it cannot see a process outside omp's
+		// tree that hides its environment.
+		if (stop.survivors.length > 0) clauses.push(`pid ${stop.survivors.join(", ")} still runs and may still hold the previous session's keys`);
+		else if (signalled.length > 0) clauses.push("each process it signalled has ended");
+		if (stop.unresolved.length > 0) {
+			clauses.push(
+				`pid ${stop.unresolved.join(", ")} may hold ${clauses.length > 0 ? "them too" : keys}: the stop could not read it again before its signal or before it ended, so did not signal it`,
+			);
+		}
+		if (stop.hidden.length > 0) {
+			clauses.push(
+				`pid ${stop.hidden.join(", ")}, which omp started, hides its environment, so the stop could not tell whether it holds ${keys}, and did not signal it`,
+			);
+		}
 		ctx.ui?.notify(
-			`secretsd: ${what}${outcome}${unread}. omp starts an MCP server it ran again under this session, which needs its own grant for each such key.`,
-			stop.survivors.length > 0 || stop.unresolved.length > 0 ? "warning" : "info",
+			`secretsd: ${clauses.join("; ")}. An MCP server that omp starts again under this session needs this session's own grant for each such key.`,
+			stop.survivors.length > 0 || stop.unresolved.length > 0 || stop.hidden.length > 0 ? "warning" : "info",
 		);
 	};
 

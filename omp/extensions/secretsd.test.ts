@@ -866,11 +866,28 @@ function carries(pid: number, entry: string): boolean {
 	}
 }
 
+/// Whether `pid` runs and hides its environment from this uid, as a process
+/// that made itself non-dumpable does.
+function hides(pid: number): boolean {
+	try {
+		readFileSync(`/proc/${pid}/environ`);
+		return false;
+	} catch {
+		return running(pid);
+	}
+}
+
+/// A `python3` command that makes itself non-dumpable (PR_SET_DUMPABLE 0), as
+/// `sudo`, `forward port` and gpg-agent do, and then sleeps.
+const HIDE = `python3 -c "import ctypes, time; ctypes.CDLL(None).prctl(4, 0, 0, 0, 0); time.sleep(300)"`;
+
 /// `pid`'s `/proc/<pid>/stat` row, as a stop reads it.
 function rowOf(pid: number): ProcessRow {
 	const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
-	const fields = stat.slice(stat.lastIndexOf(") ") + 2).split(" ");
-	return { pid, ppid: Number(fields[1]), pgid: Number(fields[2]), sid: Number(fields[3]), start: fields[19] };
+	const close = stat.lastIndexOf(") ");
+	const fields = stat.slice(close + 2).split(" ");
+	const helper = stat.slice(stat.indexOf("(") + 1, close).startsWith("omp ");
+	return { pid, ppid: Number(fields[1]), pgid: Number(fields[2]), sid: Number(fields[3]), start: fields[19], helper };
 }
 
 /// From the stop's first wait for the latest re-key, leaves `child` out of
@@ -948,7 +965,7 @@ test("a re-key stops each process holding a human-tier key under the retired ide
 	expect(notes).toHaveLength(1);
 	expect(notes[0]).toContain(`pid ${server.pid}`);
 	expect(notes[0]).toContain(`pid ${inOwnGroup.pid}`);
-	expect(notes[0]).toContain("each process the stop meant to end has ended");
+	expect(notes[0]).toContain("each process it signalled has ended");
 	const anchor = currentAnchor();
 	expect(anchor.registered).toBe(true);
 	expect(anchor.state.tokenFile).not.toBe(retired);
@@ -1154,26 +1171,93 @@ test("a descendant holding a key stops though it dropped the token file from its
 	expect(await ended(server)).toBe(true);
 });
 
-test("a descendant whose environment cannot be read stops", async () => {
+test("a process whose environment cannot be read stops under a holder or with a holder's group; otherwise the notice names it, unless it runs under a process naming a token file not retired", async () => {
 	setup();
 	fakeBroker(process.env.SECRETSD_SOCK as string);
 	humanTierGate.humanKeys = async () => new Set(["HUMAN_FIXTURE_KEY"]);
 	const owner = await mountSession("root-session");
-	// PR_SET_DUMPABLE 0 makes /proc/<pid>/environ unreadable to this uid.
-	const server = spawnFixture({}, { script: `exec python3 -c "import ctypes, time; ctypes.CDLL(None).prctl(4, 0, 0, 0, 0); time.sleep(300)"` });
-	await eventually(() => {
-		try {
-			readFileSync(`/proc/${server.pid}/environ`);
-			return false;
-		} catch {
-			return running(server.pid);
-		}
-	});
-	expect(() => readFileSync(`/proc/${server.pid}/environ`)).toThrow();
+	const retired = currentAnchor().state.tokenFile;
+	const nested = join(root(), "nested.token");
+	// One under a holder, one under omp, one under a process of another
+	// omp's identity, one under such a process under a holder, and one that
+	// leads a holder's group. None names a token file the stop can read.
+	const holder = spawnFixture({ SECRETSD_SESSION_TOKEN_FILE: retired, HUMAN_FIXTURE_KEY: "synthetic" }, { script: `${HIDE} & wait` });
+	const alone = spawnFixture({}, { script: `exec ${HIDE}` });
+	const other = spawnFixture({ SECRETSD_SESSION_TOKEN_FILE: nested }, { script: `${HIDE} & wait` });
+	const outer = spawnFixture(
+		{ SECRETSD_SESSION_TOKEN_FILE: retired, HUMAN_FIXTURE_KEY: "synthetic" },
+		{ script: `env -u HUMAN_FIXTURE_KEY SECRETSD_SESSION_TOKEN_FILE=${nested} sh -c '${HIDE} & wait' & wait` },
+	);
+	const leader = spawnFixture(
+		{ SECRETSD_SESSION_TOKEN_FILE: retired },
+		{
+			script: [
+				"exec python3 -c '",
+				"import ctypes, os, signal, subprocess",
+				"ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)",
+				'subprocess.Popen(["sleep", "300"], env={**os.environ, "HUMAN_FIXTURE_KEY": "synthetic"})',
+				"while True: signal.pause()'",
+			].join("\n"),
+		},
+	);
+	const [underHolder, underOther, inner, member] = await Promise.all([childOf(holder.pid), childOf(other.pid), childOf(outer.pid), childOf(leader.pid)]);
+	expect(await eventually(() => carries(inner, `SECRETSD_SESSION_TOKEN_FILE=${nested}`))).toBe(true);
+	const underInner = await childOf(inner);
+	expect(await eventually(() => [underHolder, alone.pid, underOther, underInner, leader.pid].every(hides))).toBe(true);
+	expect(await eventually(() => carries(member, "HUMAN_FIXTURE_KEY=synthetic"))).toBe(true);
 
-	await switchWithNotes(owner.handlers, "new", "root-session-2");
+	const notes = await switchWithNotes(owner.handlers, "new", "root-session-2");
 
-	expect(await ended(server)).toBe(true);
+	for (const stopped of [holder, outer, leader]) expect(await ended(stopped)).toBe(true);
+	expect(await eventually(() => !running(underHolder) && !running(member))).toBe(true);
+	expect([alone.pid, underOther, inner, underInner].map(running)).toEqual([true, true, true, true]);
+	expect(notes).toHaveLength(1);
+	expect(notes[0]).toContain(`pid ${leader.pid}`);
+	expect(notes[0]).toContain(`; pid ${alone.pid}, which omp started, hides its environment, so the stop could not tell whether it holds`);
+	for (const kept of [underOther, inner, underInner]) expect(notes[0]).not.toMatch(new RegExp(`\\b${kept}\\b`));
+});
+
+test("omp's own helper processes, such as its daemon, never stop, nor does what runs under one or in its group without a key of its own", async () => {
+	setup();
+	fakeBroker(process.env.SECRETSD_SOCK as string);
+	humanTierGate.humanKeys = async () => new Set(["HUMAN_FIXTURE_KEY"]);
+	const owner = await mountSession("session-a");
+	// omp's daemon names itself `omp daemon` and keeps the environment of the
+	// session that started it, here one with a key. In its group run a
+	// language server that holds no key (`sleep 300`) and a process that
+	// holds one (`sleep 301`).
+	const script = join(root(), "daemon.py");
+	writeFileSync(
+		script,
+		[
+			"import ctypes, os, signal, subprocess",
+			'ctypes.CDLL(None).prctl(15, b"omp daemon", 0, 0, 0)',
+			'keyless = {name: value for name, value in os.environ.items() if name != "HUMAN_FIXTURE_KEY"}',
+			'subprocess.Popen(["sleep", "300"], env=keyless)',
+			'subprocess.Popen(["sleep", "301"])',
+			"while True: signal.pause()",
+		].join("\n"),
+	);
+	const daemon = spawnFixture({ SECRETSD_SESSION_TOKEN_FILE: currentAnchor().state.tokenFile, HUMAN_FIXTURE_KEY: "synthetic" }, { script: `exec python3 ${script}` });
+	const child = (seconds: string) =>
+		descendantsOf(daemon.pid).find((pid) => {
+			try {
+				return readFileSync(`/proc/${pid}/cmdline`, "utf8") === `sleep\0${seconds}\0`;
+			} catch {
+				return false;
+			}
+		});
+	expect(await eventually(() => rowOf(daemon.pid).helper && child("300") !== undefined && child("301") !== undefined)).toBe(true);
+	const [server, holder] = [child("300") as number, child("301") as number];
+	expect([carries(server, "HUMAN_FIXTURE_KEY=synthetic"), carries(holder, "HUMAN_FIXTURE_KEY=synthetic")]).toEqual([false, true]);
+
+	const notes = await switchWithNotes(owner.handlers, "new", "session-b");
+
+	expect(await eventually(() => !running(holder))).toBe(true);
+	expect([running(daemon.pid), running(server)]).toEqual([true, true]);
+	expect(notes).toEqual([
+		`secretsd: signalled pid ${holder}: processes that may hold human-tier keys the previous session's grants released, the processes under them, and the processes of their MCP servers' groups; each process it signalled has ended. An MCP server that omp starts again under this session needs this session's own grant for each such key.`,
+	]);
 });
 
 test("a key the catalog named at session start still counts after it leaves the catalog", async () => {
@@ -2121,6 +2205,31 @@ test("a new process the listing of /proc shows with a retired token file is read
 	}
 });
 
+test("a new process that names a retired token file and holds no key stops only under a stopping process", async () => {
+	// Beside a holder, a process of the retired identity that holds no key
+	// starts a child every 50 ms, as a language server or an agent shell of
+	// the retired session starts builds. Each child names the retired token
+	// file and holds no key.
+	const dir = root();
+	const [retired, started] = [join(dir, "retired.token"), join(dir, "started")];
+	const holder = spawnFixture({ SECRETSD_SESSION_TOKEN_FILE: retired, HUMAN_FIXTURE_KEY: "synthetic" }, { script: "exec sleep 300" });
+	const builder = spawnFixture({ SECRETSD_SESSION_TOKEN_FILE: retired }, { script: `while :; do sleep 300 & echo "$!" >> ${started}; sleep 0.05; done` });
+	expect(await eventually(() => carries(holder.pid, "HUMAN_FIXTURE_KEY=synthetic") && existsSync(started))).toBe(true);
+	const children = () => readFileSync(started, "utf8").split("\n").filter(Boolean).map(Number);
+	const before = children().length;
+	humanTierGate.humanKeys = async () => new Set(["HUMAN_FIXTURE_KEY"]);
+	const ledger = newHolderLedger();
+	ledger.retired.add(retired);
+	const stop = await stopRetiredHolders(ledger);
+	// Children started while the stop looked again.
+	expect(children().length).toBeGreaterThan(before);
+	expect(stop.processes).toEqual([holder.pid]);
+	expect(stop.unresolved).toEqual([]);
+	expect(await ended(holder)).toBe(true);
+	expect(running(builder.pid)).toBe(true);
+	expect(children().filter(running).length).toBe(children().length);
+});
+
 test("a holder that leaves omp's tree while the list runs is still stopped", async () => {
 	setup();
 	fakeBroker(process.env.SECRETSD_SOCK as string);
@@ -2605,8 +2714,10 @@ test("a process that changes identity during any read the stop awaits before its
 
 /// A process in `stopOverTable`'s table: its parent, its initial
 /// environment, which a test changes as the stop reads them, and the tick it
-/// started at, if not the one its pid names.
-type TableProcess = { parent: number; env: string[]; start?: number };
+/// started at, if not the one its pid names; `hidden`, whether this uid may
+/// not read its environment, as for a process that made itself non-dumpable;
+/// `name`, the name its `stat` shows, if not `fixture`.
+type TableProcess = { parent: number; env: string[]; start?: number; hidden?: boolean; name?: string };
 /// Environments in a table: a holder of the retired identity `stopOverTable`
 /// stops, a process of another omp's identity, and one that names no token
 /// file and holds no key. An empty environment reads as no bytes, as while
@@ -2646,8 +2757,11 @@ async function stopOverTable(
 		hooks.beforeRead?.(pid, file, sync);
 		const entry = table.get(pid);
 		if (!entry) throw missing();
-		if (file === "stat") return `${pid} (fixture) S ${entry.parent} ${omp} ${omp} ${Array(15).fill(0).join(" ")} ${entry.start ?? pid}`;
-		if (file === "environ") return entry.env.join("\0");
+		if (file === "stat") return `${pid} (${entry.name ?? "fixture"}) S ${entry.parent} ${omp} ${omp} ${Array(15).fill(0).join(" ")} ${entry.start ?? pid}`;
+		if (file === "environ") {
+			if (entry.hidden) throw Object.assign(new Error("permission denied"), { code: "EACCES" });
+			return entry.env.join("\0");
+		}
 		if (file === "status") return `Uid:\t${process.getuid?.()}\n`;
 		if (file === `task/${pid}/children`) return [...table].filter(([, child]) => child.parent === pid).map(([child]) => child).join(" ");
 		throw new Error(`a read the table does not hold: ${path}`);
@@ -2847,6 +2961,44 @@ test("a process read once as the stop returns is named in the notice, also when 
 		expect([lists, environReads >= 2, endedRead]).toEqual([3, true, true]);
 		expect(stop.processes).toEqual([holder]);
 		expect(stop.unresolved).toEqual([late]);
+	} finally {
+		clock.mockRestore();
+	}
+});
+
+test("a process read once as the stop returns is named if it ran under a process the stop ends or shows a holder's evidence, and not if it only names the retired token file", async () => {
+	// A holder the kernel refuses to signal. As the SIGKILL grace passes, a
+	// new process of the retired identity with a key keeps the stop for an
+	// extra look. That look reads once each a child the holder starts, which
+	// holds no key, and two new processes outside omp's tree: one with a key,
+	// and one that only names the retired token file.
+	const [holder, keyed, kid, plain, late] = [17_031_001, 17_031_002, 17_031_003, 17_031_004, 17_031_005];
+	const table = new Map<number, TableProcess>([[holder, { parent: process.pid, env: tableHolder }]]);
+	let now = Date.now();
+	const clock = spyOn(Date, "now").mockImplementation(() => now);
+	let lists = 0;
+	try {
+		const stop = await stopOverTable(table, {
+			beforeList() {
+				lists++;
+				if (lists === 2 || lists === 3) now += 2_000;
+				if (lists === 3) table.set(keyed, { parent: 1, env: tableHolder });
+				if (lists === 4) {
+					table.set(plain, { parent: 1, env: ["SECRETSD_SESSION_TOKEN_FILE=/fixture/retired"] });
+					table.set(late, { parent: 1, env: tableHolder });
+				}
+			},
+			beforeRead(pid, file) {
+				if (pid === holder && file === `task/${holder}/children` && lists === 3 && !table.has(kid)) table.set(kid, { parent: holder, env: tablePlain });
+			},
+			onSignal(pid) {
+				if (pid === holder) throw new Error("synthetic EPERM");
+				endProcess(table, pid);
+			},
+		});
+		expect(lists).toBe(4);
+		expect(stop.processes).toEqual([keyed]);
+		expect(stop.unresolved).toEqual([kid, late]);
 	} finally {
 		clock.mockRestore();
 	}
@@ -3649,6 +3801,64 @@ test.each([
 	}
 });
 
+test.each([
+	["holds no key by its second read, keeps running, unnamed", "plain"],
+	["holds a key by its second read, stops", "key"],
+	["hides its environment by its second read, keeps running, and is reported", "hidden"],
+] as const)("a process new in the listing of /proc whose first read names the retired token file, outside a stopping process, and which %s", async (_case, then) => {
+	// After the holder's signal, the listing shows a process of the retired
+	// identity under pid 1 that holds no key. Just before the stop's second
+	// read of its environment (the third in all, after the glance), it
+	// changes.
+	const [holder, late] = [17_030_001, 17_030_002];
+	const table = new Map<number, TableProcess>([[holder, { parent: process.pid, env: tableHolder }]]);
+	let [lists, reads] = [0, 0];
+	const stop = await stopOverTable(table, {
+		beforeList() {
+			if (++lists === 2) table.set(late, { parent: 1, env: ["SECRETSD_SESSION_TOKEN_FILE=/fixture/retired"] });
+		},
+		beforeRead(pid, file, sync) {
+			if (pid !== late || sync || file !== "environ" || ++reads !== 3) return;
+			if (then === "key") change(table, late, { env: tableHolder });
+			if (then === "hidden") change(table, late, { hidden: true });
+		},
+		onSignal(pid) {
+			endProcess(table, pid);
+		},
+	});
+	expect(reads).toBeGreaterThanOrEqual(3);
+	expect(stop.processes).toEqual(then === "key" ? [holder, late] : [holder]);
+	expect(stop.unresolved).toEqual([]);
+	expect(stop.hidden).toEqual(then === "hidden" ? [late] : []);
+});
+
+test.each([
+	["names itself so from the start", false],
+	["names itself so after the stop took it", true],
+] as const)("one of omp's own helpers under a holder is never signalled, and a process under it that holds no key keeps running: a helper that %s", async (_case, late) => {
+	// Under a holder runs a process with the holder's environment that is or
+	// becomes `omp daemon`, just before the stop's synchronous read of its
+	// `stat` before a signal; under that runs a process of the retired
+	// identity that holds no key.
+	const [holder, helper, child] = [17_032_001, 17_032_002, 17_032_003];
+	const table = new Map<number, TableProcess>([
+		[holder, { parent: process.pid, env: tableHolder }],
+		[helper, { parent: holder, env: tableHolder, ...(late ? {} : { name: "omp daemon" }) }],
+		[child, { parent: helper, env: ["SECRETSD_SESSION_TOKEN_FILE=/fixture/retired"] }],
+	]);
+	const stop = await stopOverTable(table, {
+		beforeRead(pid, file, sync) {
+			if (pid === helper && file === "stat" && sync) change(table, helper, { name: "omp daemon" });
+		},
+		onSignal(pid) {
+			endProcess(table, pid);
+		},
+	});
+	expect(stop.processes).toEqual([holder]);
+	expect([table.has(helper), table.has(child)]).toEqual([true, true]);
+	expect([stop.unresolved, stop.hidden]).toEqual([[], []]);
+});
+
 test("a child of a holder under a process of another omp's identity keeps running when that process exits between the first look and the stop's next read of the holder's parent", async () => {
 	// The first look records the holder under the process of another omp's
 	// identity, and the child under the holder. That process exits as the
@@ -3895,8 +4105,44 @@ test("a notice names only the signals the kernel accepted", async () => {
 	expect(denied).toEqual(["SIGTERM", "SIGKILL"]);
 	expect(running(server.pid)).toBe(true);
 	expect(notes).toEqual([
-		`secretsd: pid ${server.pid} still runs and may still hold the previous session's keys. omp starts an MCP server it ran again under this session, which needs its own grant for each such key.`,
+		`secretsd: pid ${server.pid} still runs and may still hold the previous session's keys. An MCP server that omp starts again under this session needs this session's own grant for each such key.`,
 	]);
+});
+
+test("a notice says only that each process the stop signalled has ended: it cannot see a holder outside omp's tree that hides its environment", async () => {
+	setup();
+	fakeBroker(process.env.SECRETSD_SOCK as string);
+	humanTierGate.humanKeys = async () => new Set(["HUMAN_FIXTURE_KEY"]);
+	const owner = await mountSession("session-a");
+	const retired = currentAnchor().state.tokenFile;
+	const server = spawnFixture({ SECRETSD_SESSION_TOKEN_FILE: retired, HUMAN_FIXTURE_KEY: "synthetic" }, { script: "exec sleep 300" });
+	// A holder of the same identity that left omp's tree and hides its
+	// environment, so its token file too.
+	const pidFile = join(root(), "outside");
+	const launcher = spawnFixture(
+		{ SECRETSD_SESSION_TOKEN_FILE: retired, HUMAN_FIXTURE_KEY: "synthetic" },
+		{ script: `setsid sh -c 'echo "$$" > ${pidFile}; exec ${HIDE}' &` },
+	);
+	expect(await ended(launcher)).toBe(true);
+	expect(await eventually(() => existsSync(pidFile) && readFileSync(pidFile, "utf8").trim() !== "")).toBe(true);
+	const outside = Number(readFileSync(pidFile, "utf8"));
+	try {
+		expect(await eventually(() => hides(outside))).toBe(true);
+		expect(descendantsOf(process.pid)).not.toContain(outside);
+
+		const notes = await switchWithNotes(owner.handlers, "new", "session-b");
+
+		expect(await ended(server)).toBe(true);
+		expect(notes).toEqual([
+			`secretsd: signalled pid ${server.pid}: processes that may hold human-tier keys the previous session's grants released, the processes under them, and the processes of their MCP servers' groups; each process it signalled has ended. An MCP server that omp starts again under this session needs this session's own grant for each such key.`,
+		]);
+	} finally {
+		try {
+			process.kill(outside, "SIGKILL");
+		} catch {
+			// Already gone.
+		}
+	}
 });
 
 test("a daemon of a holder, reparented out of omp's tree, stops by its token file", async () => {
