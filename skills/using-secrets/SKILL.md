@@ -94,8 +94,22 @@ are:
 
 - **The daemon restarted.** It lost every registration and grant with it. Retry the command
   **once** — the plugin re-registers automatically — and expect one fresh touch.
-- **The session ended, or was replaced** (`/new` or an equivalent session switch). Each
-  session has its own grants; a new one starts with none.
+- **The session ended, or was replaced** (`/new`, `/resume`, `/fork` or an equivalent
+  session switch). Each session has its own grants; a new one starts with none. In omp on
+  Linux the switch also tries to stop each process omp started that may hold a human-tier
+  key from the previous session (best effort: a process that left omp's tree without its
+  token file is not found, nor one outside the tree that hides its environment; one in the
+  tree that hides it stops only under a process the stop ends, and a notice names it
+  otherwise). omp's own helper processes, such as its daemon, never stop. omp starts again
+  only the MCP servers it ran. omp 19.9 starts one under the new session only when the
+  session reconnects to it (a tool call that fails, or `/mcp reconnect`); until then its
+  `secrets` call fails. Each key such a server reads needs a fresh grant in the new session,
+  which servers that read the same key share. Any other stopped process stays stopped.
+  `secrets lock` does not stop such processes. A value an MCP config takes from a `!command`
+  (a stdio `env` value or an http header such as `!secrets get KEY`) is different: omp keeps
+  it until a reconnect or `/mcp reload` and uses it again in the new session, with no grant.
+  Run such a server as `secrets KEY -- <server>` instead, so that it reads the key only
+  through a grant.
 - **`secrets lock` ran.** It wipes every grant on the daemon, for every session, on purpose.
 - **The key's backing file was edited or rotated.** The daemon invalidates a grant the moment
   the ciphertext it decrypted changes; the next request needs a fresh touch.

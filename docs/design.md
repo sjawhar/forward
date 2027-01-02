@@ -463,6 +463,192 @@ request → pending → decrypting → granted ──(session end | lock | its o
   unregister, displacement and confirmed reap. It removes grants, pending
   approvals and receipts for the registration and preserves learned agent
   terminals and unrelated scopes.
+- A grant cannot take back a value a process already read. So in omp on
+  Linux, when the owner's session ID changes (`/new`, `/resume`, `/fork`),
+  the extension registers the next identity, then, as a best effort, signals
+  the processes that may hold a human-tier key from a retired identity.
+  - Scope: processes omp started. That is its descendants, found through
+    `/proc/<pid>/task/<tid>/children`, and any process, in the tree or not,
+    whose initial environment names a token file this tree gave up. Only
+    this tree minted those paths (each has a random suffix), so such a
+    process most likely inherited the tree's environment, for example a
+    daemon that an MCP server started. Any process of the same uid could
+    copy the variable; the stop trusts that uid.
+  - Holders: in that scope, a process with a variable named like a
+    human-tier key. The names are every name a `secrets list` in that omp
+    process reported; the stop waits up to five seconds for the list that
+    session start began. If every list succeeded and none named a key,
+    nothing stops; a key added and removed between two lists escapes this.
+    If no list named a key and a list failed or did not finish, every
+    descendant that names a retired token file is a holder too, at the
+    first look and after it, unless one of omp's helpers runs above it.
+  - A process whose environment cannot be read (one that made itself
+    non-dumpable, such as `sudo`, `forward port` or gpg-agent) shows
+    nothing. It stops under a stopping process or with a holder's group.
+    Otherwise, if it is a descendant of the same uid that runs under no
+    process naming a token file not retired, the notice names it and the
+    stop does not signal it.
+  - Never signalled: a process that names a token file the stop does not
+    cover (the current one, a nested omp's, or one a re-key retires while
+    the stop runs). A process under one stops only for what it shows
+    itself, never as a process under a stopping one or as a member of a
+    holder's group. omp's own process group never counts as a holder's
+    group; a holder in it stops alone.
+  - Never signalled either: one of omp's own helper processes, whose name
+    begins `omp ` (the rule the omp walk above uses), such as omp's daemon
+    (`omp daemon`). The daemon keeps the environment of the session that
+    started it, so it names that session's token file, and it serves every
+    session. That token file, also one still in use, does not count for
+    what runs under the helper. A process under a helper stops only for
+    what it shows itself unless a process the stop ends runs between them:
+    a holder under omp's daemon stops with its descendants. A group a
+    helper leads is not a holder's group.
+  - Each holder stops with its descendants. A holder in a process group the
+    tree made (an MCP stdio server's) also stops each process of that group
+    in the scope, so a wrapper that started it ends too. Processes that hold
+    only agent-tier keys stop only that way. Each signal goes to one
+    process, never to a group: a group can hold a process the stop cannot
+    see.
+  - The first look reads each process that the listing of `/proc` or the
+    walk down omp's tree shows; the two run at once, so a process can show
+    in only one. From it the stop takes the holders and their groups.
+  - SIGTERM, then SIGKILL after one second to whatever is left, including
+    each process under a stopping one, and each new process whose first read
+    names a retired token file and whose second shows a holder's evidence: a
+    human-tier key, or, when no list named a key and one failed, a retired
+    token file, if the process runs in omp's tree at that read with none of
+    omp's helpers above it. A new process that names a retired token file
+    and no key, such as a build that a language server or an agent shell of
+    the retired session starts, holds only what its parent gave it, and the
+    stop judges that parent itself; a child that a holder forks without exec
+    keeps the holder's key. Such a process is read in two looks, at least
+    100 ms apart, before the stop takes it, because between fork and exec a
+    child still shows its parent's environment. The second read finds it by
+    pid and start time, also after its parent exited. Under a process that
+    names a token file not retired, only a holder's evidence takes it. A
+    notice names only the signals the kernel accepted, and says only that
+    each process the stop signalled has ended or still runs (also one
+    signalled before and unreadable just before SIGKILL). It names each
+    process the stop did not signal because it could not read it again: read
+    only once before the stop ended (unless a read as it returns finds it
+    ended, naming a token file not retired, or, outside a stopping process,
+    showing no holder's evidence; that read and a check of its start time
+    run synchronously), or unreadable just before its signal. It names each
+    process that hides its environment as above, and each new process whose
+    first read named a retired token file and which hides its environment by
+    the second.
+  - The stop sends no signal until the broker steps of the latest re-key,
+    which register the identity in use then, are done: an MCP server that
+    omp starts again after the stop presents that identity's token file to
+    `secrets`. An omp whose MCP manager runs each server itself (v18, such
+    as 8f4e9c8e) does so at once when the server's transport closes; omp
+    19.9 does so when the session reconnects to the server, which can
+    follow at once. That wait can be long, so after it the stop reads each
+    process again just before its
+    own signal: first the processes above it, from the parent it has then,
+    each checked once read to be the parent of the process below it still;
+    then, synchronously, the process itself, so one that changed identity
+    meanwhile is judged as it is now. The stop does nothing else between
+    that read and the signal, though the process can still run between
+    them. It leaves out each one that names a token file not retired by
+    then, or runs under one and shows no holder's evidence itself. The stop
+    records each process whose latest read, checked by its start time,
+    named such a token file, and the parent it reads each process under. A
+    process counts as under a recorded one if its recorded parents, or the
+    parents the walk finds, reach one. Once found so, it stays so until it
+    ends: a signal that ends a process moves what runs under it to another
+    parent, a listing of a process's children can leave one out when
+    another child exits during the read (proc_tid_children(5)), and the
+    process above it can change to the retired identity. A process read
+    naming such a token file, then a retired one or none, is no longer
+    recorded: it keeps what the stop found under it before, but a child it
+    starts after that change counts as under one only for the processes
+    above it. A process the stop ends whose last read named such a token
+    file is read again before each look judges what runs under it, and the
+    parent of each process it ends is read again after each listing of its
+    children: when that parent changed, a child the process starts after
+    that counts by the parent it has then, found among the processes that
+    look read, or else read then with its environment, which counts if the
+    process, read again, still runs under it; it is recorded before what
+    the listing showed. A process gone by that read keeps the parent the
+    look read it under; one the look did not read counts only if the record
+    holds it already. A record that changes keeps what it showed before for
+    each process the stop found under one. A child the walk down lists
+    counts if its row names as its parent a process the walk read whose
+    start, read again after the child's, is unchanged, since a parent that
+    ended leaves its pid to a later process.
+    A subreaper above adopts the children of a process that exits, so a
+    child whose parent ended is read again, and counts if a process the walk
+    read, still running, is its parent by then.
+  - A read of a process's environment with no bytes, which a process shows
+    for a moment while it execs or exits, says nothing of it and changes no
+    record. The first look reads it up to three times in all, 100 ms apart;
+    a process that still shows none holds no key, so the stop takes it only
+    with a holder's group, and the notice does not name it. A later look
+    reads a new process that shows none again in the next listing, up to
+    three listings. It does so too for one whose first read, checked by its
+    start time, shows none, unless it runs under a process the stop ends:
+    the first read of a new process is not checked, so only a checked read
+    ties a retired token file to it. One still waiting for a listing as the
+    stop returns, such as one new in the last look, is read then, between
+    two reads of its start, and the notice names it if it names a retired
+    token file and shows a holder's evidence. A process read once stays
+    so, for a later look to read again; the walk up and the read just
+    before a signal read again, as
+    after a failed read. A process read once with an empty environment
+    shows no bytes at each read: the stop never signals it, and the notice
+    names it.
+  - A read of `/proc` that fails without saying the process is gone or
+    cannot be read by this uid (out of file descriptors, for example) is
+    tried three times, 100 ms apart. The reads of the environment and
+    `stat` just before a signal run synchronously, so that the stop does
+    nothing else between them and the signal; when one of them fails so,
+    the stop tries again from the walk up. A process still unread then just
+    before its signal is not signalled and the notice names it; any other
+    such read ends the stop with a warning.
+  - Re-keys that overlap share stops: one runs and one waits. Each covers
+    the token files retired when it starts; one a later re-key retires waits
+    for that re-key's broker steps. A re-key waits for its stop at most 25
+    seconds (omp gives a handler 30); then it gives only a notice that the
+    stop goes on. If the broker is down, the next request registers the next
+    identity.
+  - An MCP server that omp starts again runs under the next identity only
+    when it starts from this process's environment: at once in omp v18;
+    in omp 19.9, whose MCP host never restarts a unit, only when the
+    session reconnects (a tool call that fails before its request is sent,
+    a lost link, or `/mcp reconnect`). Until then the host starts the
+    server again for the next request from the spec it stored, which names
+    the retired token file, so its `secrets` call fails and no key leaks.
+    Each key a server under the next identity reads needs a grant of the
+    next session, which servers that read the same key share. Other
+    stopped processes stay stopped. With `mcp.shared` on, omp 19.9's
+    default, omp's daemon starts each MCP server, and secretsd refuses a
+    `secrets` call under the daemon (`FOREIGN_CALLER`), so no such server
+    holds a human-tier key and the stop has nothing to end there.
+  - A value that omp's config takes from a `!command`, such as an MCP stdio
+    `env` value or an http header `!secrets get KEY`, is held by omp, not by
+    a process the stop can end. omp keeps each result for the life of its
+    process and runs the command again only on a reconnect, `/mcp reload`,
+    or, for a header, a 401 or 403. omp 19.9 starts a stdio server again
+    from the spec it stored, whose environment holds the value, and sends
+    the header as it is. So the next session's server can use the old key
+    with no grant, and neither the stop nor `UNREGISTER` reaches it. A
+    server whose command is `secrets KEY -- <server>` reads the key only
+    through a grant, and does not have this gap.
+  - Without `/proc/<pid>/task/<tid>/children` (`CONFIG_PROC_CHILDREN`)
+    nothing stops and the extension warns.
+  - The stop sees a process only while it is omp's descendant or names a
+    retired token file. One that leaves omp's tree with no token file in its
+    environment before the stop sees it keeps running, for example a child
+    forked on SIGTERM whose parent exits at once. A child that a process
+    the stop counts as under one that names a token file not retired
+    starts after the stop last read that process's children (in a look, or
+    just before its signal), and that the process's exit moves before the
+    stop reads the child under it, is judged by the parent it has by then.
+    A process outside omp's tree that hides its environment shows no token
+    file, so the stop does not see it and the notice does not name it. A
+    process that read a key can also copy it anywhere. `secrets lock` does
+    not stop holders.
 - `/restart` replaces the omp image in the same PID. If the daemon never
   applies `UNREGISTER`, processes in that tree holding the old token can
   still use it, subject to grant expiry or revocation. Per-anchor names keep
