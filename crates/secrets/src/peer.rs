@@ -7,12 +7,14 @@
 //!
 //! Note that `containment` deliberately keeps two identity types. This crate
 //! uses the pidfd-pinned one, and the loopback-TCP resolver forward needs
-//! cannot be substituted for it: a pinned pid cannot be recycled between the
-//! kernel's report and the `/proc` walk, and an unpinned one can.
+//! cannot substitute for it. The daemon checks the pinned endpoints after the
+//! numeric ancestry walk, since a pinned process's PID can be recycled.
 
+use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 
 pub use containment::pinned::{Liveness, PinnedPeer as PeerIdentity};
+use nix::poll::{PollFd, PollFlags};
 
 use crate::proto::ErrCode;
 
@@ -26,6 +28,18 @@ use crate::proto::ErrCode;
 pub fn identify(stream: &UnixStream) -> Result<PeerIdentity, ErrCode> {
     PeerIdentity::from_stream(stream).map_err(|_| ErrCode::Internal)
 }
+// On a Linux Unix stream, POLLIN also reports readable EOF after write
+// shutdown, including when another process holds a duplicate of the client.
+pub(crate) fn lease_poll_fds<'a>(
+    stream: &'a UnixStream,
+    owner: &'a PeerIdentity,
+) -> [PollFd<'a>; 2] {
+    [
+        PollFd::new(stream.as_fd(), PollFlags::POLLIN),
+        PollFd::new(owner.as_fd(), PollFlags::POLLIN),
+    ]
+}
+
 /// Pin the current process, for tests that need a concrete identity.
 ///
 /// Both ends of a socket pair live in this process, so the pinned pid is our

@@ -1,13 +1,19 @@
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use super::{QueueLimits, RequestId, RequestState};
-use crate::capability::CAPABILITY_KEY_PREFIX;
-use crate::grants::Scope;
+use crate::grants::{GrantId, RegistrationId, Scope};
 use crate::proto::ErrCode;
 use crate::secret::SecretName;
 
+mod enqueue;
+
+pub(crate) type Completion = Arc<Mutex<Option<Result<GrantId, ErrCode>>>>;
+
 #[derive(Debug)]
 pub(super) struct PendingRequest {
+    pub(super) completion: Completion,
+    pub(super) last_failure: Option<ErrCode>,
     pub(super) id: RequestId,
     pub(super) scope: Scope,
     pub(super) key: SecretName,
@@ -31,7 +37,7 @@ pub struct Queue {
     pub(super) limits: QueueLimits,
     next_id: u64,
     generation: u64,
-    inflight: Option<RequestId>,
+    inflight: Option<(RequestId, u64)>,
     last_finished: Option<Instant>,
 }
 
@@ -48,90 +54,29 @@ impl Queue {
         }
     }
 
-    /// Add a request, coalescing an identical pending one.
-    pub fn enqueue(
-        &mut self,
-        scope: Scope,
-        key: SecretName,
-        now: Instant,
-        requested_ttl: Option<u64>,
-    ) -> Result<RequestId, ErrCode> {
-        let capability = key.as_str().starts_with(CAPABILITY_KEY_PREFIX);
-        if !capability
-            && let Some(existing) = self.requests.iter().find(|request| {
-                request.scope == scope
-                    && request.key == key
-                    && matches!(
-                        request.state,
-                        RequestState::Pending | RequestState::Decrypting
-                    )
-            })
-        {
-            return Ok(existing.id);
-        }
-        let active = self
-            .requests
-            .iter()
-            .filter(|request| {
-                request.scope == scope
-                    && (!capability || request.key.as_str().starts_with(CAPABILITY_KEY_PREFIX))
-                    && matches!(
-                        request.state,
-                        RequestState::Pending | RequestState::Decrypting
-                    )
-            })
-            .count();
-        let limit = if capability {
-            1
-        } else {
-            self.limits.max_pending_per_scope
-        };
-        if active >= limit {
-            return Err(ErrCode::TooManyPending);
-        }
-        let id = RequestId(self.next_id);
-        self.next_id = self.next_id.saturating_add(1);
-        self.requests.push(PendingRequest {
-            id,
-            scope,
-            key,
-            state: RequestState::Pending,
-            generation: 0,
-            attempts: 0,
-            retried_at: None,
-            created: now,
-            requested_ttl,
-        });
-        Ok(id)
-    }
-
     /// The next request eligible to touch the hardware, if any.
     pub fn next_ready(&self, now: Instant) -> Option<RequestId> {
-        if self.inflight.is_some() {
-            return None;
-        }
-        if let Some(last) = self.last_finished
-            && now
-                .checked_duration_since(last)
-                .is_some_and(|elapsed| elapsed < self.limits.cooldown)
-        {
+        self.next_ready_for(now, |_| true)
+    }
+
+    pub(crate) fn next_ready_for(
+        &self,
+        now: Instant,
+        eligible: impl Fn(&Scope) -> bool,
+    ) -> Option<RequestId> {
+        if !self.hardware_ready(now) {
             return None;
         }
         let retry_delay = self.retry_delay();
         self.requests
             .iter()
-            .find(|request| request.is_ready(retry_delay, now))
+            .find(|request| request.is_ready(retry_delay, now) && eligible(&request.scope))
             .map(|request| request.id)
     }
 
     /// Mark a request as decrypting, returning its generation.
     pub fn mark_decrypting(&mut self, id: RequestId, now: Instant) -> Option<u64> {
-        if self.inflight.is_some()
-            || self.last_finished.is_some_and(|last| {
-                now.checked_duration_since(last)
-                    .is_some_and(|elapsed| elapsed < self.limits.cooldown)
-            })
-        {
+        if !self.hardware_ready(now) {
             return None;
         }
         let retry_delay = self.retry_delay();
@@ -139,12 +84,20 @@ impl Queue {
         if !request.is_ready(retry_delay, now) {
             return None;
         }
-        self.generation = self.generation.saturating_add(1);
+        self.generation = self.generation.checked_add(1)?;
         let generation = self.generation;
         request.state = RequestState::Decrypting;
         request.generation = generation;
-        self.inflight = Some(id);
+        self.inflight = Some((id, generation));
         Some(generation)
+    }
+
+    pub(crate) fn hardware_ready(&self, now: Instant) -> bool {
+        self.inflight.is_none()
+            && !self.last_finished.is_some_and(|last| {
+                now.checked_duration_since(last)
+                    .is_some_and(|elapsed| elapsed < self.limits.cooldown)
+            })
     }
 
     /// The one-based number of a request's decrypt currently in flight.
@@ -164,42 +117,117 @@ impl Queue {
         })
     }
 
-    /// Whether a completing decrypt may still install its grant.
-    pub fn complete(&mut self, id: RequestId, generation: u64, now: Instant) -> bool {
+    pub(crate) fn completion(&self, id: RequestId) -> Option<Completion> {
+        self.requests
+            .iter()
+            .find(|request| request.id == id)
+            .map(|request| Arc::clone(&request.completion))
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn hardware_state(&self) -> (Option<(RequestId, u64)>, Option<Instant>) {
+        (self.inflight, self.last_finished)
+    }
+
+    pub(crate) const fn hardware_idle(&self) -> bool {
+        self.inflight.is_none()
+    }
+
+    pub(crate) fn owns_hardware(&self, id: RequestId, generation: u64) -> bool {
+        self.inflight == Some((id, generation))
+    }
+
+    pub(crate) fn release_hardware(
+        &mut self,
+        id: RequestId,
+        generation: u64,
+        finished: Option<Instant>,
+    ) -> bool {
+        if !self.owns_hardware(id, generation) {
+            return false;
+        }
+        self.inflight = None;
+        if let Some(finished) = finished {
+            self.last_finished = Some(finished);
+        }
+        true
+    }
+
+    pub(crate) fn grant(&mut self, id: RequestId, generation: u64, grant: GrantId) {
+        if let Some(request) = self.requests.iter_mut().find(|request| {
+            request.id == id
+                && request.generation == generation
+                && request.state == RequestState::Decrypting
+        }) {
+            request.complete(RequestState::Granted, Ok(grant));
+        }
+    }
+
+    pub(crate) fn fail_attempt(&mut self, id: RequestId, generation: u64, error: ErrCode) {
+        if let Some(request) = self.requests.iter_mut().find(|request| {
+            request.id == id
+                && request.generation == generation
+                && request.state == RequestState::Decrypting
+        }) {
+            request.complete(RequestState::Failed, Err(error));
+        }
+    }
+
+    pub(crate) fn retire(&mut self, ids: &[RegistrationId]) {
+        self.requests.retain_mut(|request| {
+            if !request
+                .scope
+                .registration()
+                .is_some_and(|id| ids.contains(&id))
+            {
+                return true;
+            }
+            if request.is_pending() || request.state == RequestState::Granted {
+                request.complete(RequestState::Denied, Err(ErrCode::Denied));
+            }
+            false
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn finish(&mut self, id: RequestId, now: Instant) {
+        if let Some((_, generation)) = self.inflight {
+            self.release_hardware(id, generation, Some(now));
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn complete(&mut self, id: RequestId, generation: u64, now: Instant) -> bool {
+        self.release_hardware(id, generation, Some(now));
         let still_current = self.is_decrypting(id, generation);
-        if still_current
-            && let Some(request) = self.requests.iter_mut().find(|request| request.id == id)
+        if let Some(request) = self.requests.iter_mut().find(|request| request.id == id)
+            && still_current
         {
             request.state = RequestState::Granted;
         }
-        self.finish(id, now);
         still_current
     }
 
-    /// Release the hardware and start the cooldown.
-    pub fn finish(&mut self, id: RequestId, now: Instant) {
-        if self.inflight == Some(id) {
-            self.inflight = None;
+    #[cfg(test)]
+    pub(crate) fn fail(&mut self, id: RequestId, now: Instant) {
+        if let Some((_, generation)) = self.inflight {
+            self.release_hardware(id, generation, Some(now));
+            self.fail_attempt(id, generation, ErrCode::Internal);
         }
-        self.last_finished = Some(now);
+    }
+}
+
+impl PendingRequest {
+    pub(super) const fn is_pending(&self) -> bool {
+        matches!(self.state, RequestState::Pending | RequestState::Decrypting)
     }
 
-    /// Mark a decrypt as failed without overriding a final request state.
-    pub fn fail(&mut self, id: RequestId, now: Instant) {
-        let failed = self
-            .requests
-            .iter_mut()
-            .find(|request| request.id == id)
-            .is_some_and(|request| {
-                if request.state == RequestState::Decrypting {
-                    request.state = RequestState::Failed;
-                    true
-                } else {
-                    false
-                }
-            });
-        if failed {
-            self.finish(id, now);
-        }
+    pub(super) fn complete(&mut self, state: RequestState, completion: Result<GrantId, ErrCode>) {
+        self.state = state;
+        self.last_failure = None;
+        *self
+            .completion
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(completion);
     }
 }

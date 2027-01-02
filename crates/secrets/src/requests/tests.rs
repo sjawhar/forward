@@ -1,12 +1,12 @@
 use std::time::{Duration, Instant};
 
 use super::*;
-use crate::grants::{Scope, SessionToken};
+use crate::grants::{RegistrationId, Scope};
 use crate::proto::ErrCode;
 use crate::secret::SecretName;
 
 fn scope(byte: u8) -> Scope {
-    Scope::Session(SessionToken::parse_hex(&format!("{byte:02x}").repeat(32)).unwrap())
+    Scope::Session(RegistrationId(u64::from(byte)))
 }
 
 fn name(raw: &str) -> SecretName {

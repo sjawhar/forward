@@ -20,11 +20,8 @@ fn every_kind(scope: Scope, now: Instant) -> Tables {
     tables
 }
 
-fn tty() -> Scope {
-    Scope::Tty {
-        tty: TTY.to_owned(),
-        boot_id: "boot".to_owned(),
-    }
+fn tty() -> (Scope, nix::pty::OpenptyResult) {
+    crate::grants::test_scope(TTY)
 }
 
 fn caller_tty() -> CallerScope {
@@ -47,7 +44,8 @@ fn a_session_grant_is_found_beside_every_other_kind() {
 #[cfg_attr(miri, ignore)]
 fn a_tty_grant_is_found_beside_every_other_kind() {
     let now = Instant::now();
-    let answer = every_kind(tty(), now).render(now);
+    let (scope, _pty) = tty();
+    let answer = every_kind(scope, now).render(now);
     assert!(answer.contains("\n\nKIND\t"), "both tables: {answer}");
 
     assert!(lists_grant(&answer, &name("K"), &caller_tty()));
@@ -65,11 +63,13 @@ fn a_key_scope_age_answer_is_still_read() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn a_request_row_is_not_a_grant() {
     let now = Instant::now();
     let mut tables = Tables::new();
     tables.request(session(), "K", now);
-    tables.request(tty(), "K", now);
+    let (scope, _pty) = tty();
+    tables.request(scope, "K", now);
     let answer = tables.render(now);
     let expected = "KIND\tNAME\tSCOPE\tSTATE\tEXPIRES\n\
                     request\tK\tsession\tpending, id 1\t90s\n\

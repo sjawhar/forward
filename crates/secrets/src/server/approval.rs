@@ -1,172 +1,162 @@
 use std::time::Instant;
 
 use super::dispatch::{Decision, Outcome};
+use super::reply::GrantReply;
 use super::{Shared, lock_state, wait_state};
 use crate::audit::sanitize_audit_value;
-use crate::grants::{Scope, ScopeUse};
+use crate::grants::{GrantId, RegistrationId, Scope, ScopeUse};
 use crate::proto::ErrCode;
-use crate::requests::{RequestId, RequestState};
+use crate::requests::RequestId;
 use crate::secret::SecretName;
+use crate::store::OpenedHumanFile;
 
 mod access;
+#[cfg(test)]
+mod close_tests;
+#[cfg(test)]
+mod invariants;
 
 pub(super) use access::Access;
 use access::resolve_access;
 
-enum Approval {
-    Granted {
-        source: Option<String>,
-        request_id: Option<RequestId>,
-    },
-    Refused(ErrCode),
-    Incomplete {
-        error: ErrCode,
-        request_id: RequestId,
-    },
+struct Approved {
+    grant: GrantId,
+    source: String,
+    request_id: Option<RequestId>,
+    lock_epoch: u64,
 }
 
-fn failure_for(state: &super::State, id: RequestId, fallback: ErrCode) -> ErrCode {
-    state
-        .failures
-        .iter()
-        .rev()
-        .find(|(failed_id, _)| *failed_id == id)
-        .map_or(fallback, |(_, error)| *error)
+#[derive(Clone, Copy)]
+pub(super) enum GrantAction {
+    Read,
+    Request,
+    Authorize,
 }
 
-#[allow(
-    clippy::too_many_lines,
-    reason = "one state machine owns the full grant-or-refuse decision; splitting it would only rename the seams"
-)]
 fn await_approval(
     shared: &Shared,
     scope: &Scope,
     key: &SecretName,
     force_fresh: bool,
     requested_ttl: Option<u64>,
-) -> Approval {
+) -> Result<Approved, (ErrCode, Option<RequestId>)> {
     let (mutex, condvar) = &**shared;
     let mut state = lock_state(mutex);
-    if let Some((_, source, identity)) = state.grants.lookup(scope, key, Instant::now()) {
-        let source = source.to_owned();
-        let identity = identity.clone();
-        if state
-            .store
-            .identity(key)
-            .is_ok_and(|current| current == identity)
-        {
-            if force_fresh {
-                state.grants.revoke(scope, key);
-            } else {
-                drop(state);
-                return Approval::Granted {
-                    source: Some(source),
-                    request_id: None,
-                };
+    let source = loop {
+        if !state.origin_live(scope.registration()) {
+            return Err((ErrCode::UnknownToken, None));
+        }
+        let snapshot = state
+            .grants
+            .get(scope, key, Instant::now())
+            .map(|grant| grant.id.clone());
+        let store = state.store.clone();
+        drop(state);
+        let (located, identity) = if snapshot.is_some() {
+            match store.open(key) {
+                Ok(OpenedHumanFile {
+                    label,
+                    identity,
+                    file,
+                }) => {
+                    // A filesystem close can wait as well as open or fstat.
+                    #[cfg(test)]
+                    crate::decrypt::observation::note(
+                        crate::decrypt::observation::Point::BeforeCachedCiphertextClose,
+                    );
+                    drop(file);
+                    (Ok(label), Some(identity))
+                }
+                Err(error) => (Err(error), None),
             }
         } else {
-            // Keep the lock while revoking and re-resolving: releasing it would permit
-            // a concurrent request to observe cached plaintext after its file changed.
-            state.grants.revoke(scope, key);
-            tracing::info!(
-                key = %key.as_str(),
-                source = %sanitize_audit_value(&source),
-                "grant invalidated after backing file changed"
-            );
+            (store.locate(key), None)
+        };
+        #[cfg(test)]
+        crate::decrypt::observation::note(crate::decrypt::observation::Point::StoreLocated);
+        state = lock_state(mutex);
+        if !state.origin_live(scope.registration()) {
+            return Err((ErrCode::Denied, None));
+        }
+        let grant = state.grants.get(scope, key, Instant::now());
+        match (snapshot, grant) {
+            (Some(snapshot), Some(grant)) if snapshot.matches(&grant.id) => {
+                if !force_fresh && identity.as_ref() == Some(&grant.origin.identity) {
+                    return Ok(Approved {
+                        grant: grant.id.clone(),
+                        source: grant.origin.source.clone(),
+                        request_id: None,
+                        lock_epoch: state.lock_epoch,
+                    });
+                }
+                if !force_fresh {
+                    tracing::info!(key = %sanitize_audit_value(key.as_str()), source = %sanitize_audit_value(&grant.origin.source), "grant invalidated after backing file changed");
+                }
+                state.grants.revoke(scope, key);
+            }
+            (_, None) => {}
+            _ => continue,
+        }
+        break located.map_err(|error| (error, None))?;
+    };
+    let id = state
+        .queue
+        .enqueue(scope.clone(), key.clone(), Instant::now(), requested_ttl)
+        .map_err(|error| (error, None))?;
+    let completion = state
+        .queue
+        .completion(id)
+        .ok_or((ErrCode::Internal, Some(id)))?;
+    let deadline = state
+        .queue
+        .deadline_for(id)
+        .ok_or((ErrCode::Internal, Some(id)))?;
+    condvar.notify_all();
+    loop {
+        let result = completion
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(result) = result {
+            return result
+                .map(|grant| Approved {
+                    grant,
+                    source,
+                    request_id: Some(id),
+                    lock_epoch: state.lock_epoch,
+                })
+                .map_err(|error| (error, Some(id)));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            // Every terminal transition fills the completion cell under this lock.
+            // A request that cannot time out here broke that invariant.
+            if !state.queue.timeout(id, Instant::now()) {
+                return Err((ErrCode::Internal, Some(id)));
+            }
+            condvar.notify_all();
+        } else {
+            state = wait_state(condvar, state, remaining);
         }
     }
-    let source = match state.store.locate(key) {
-        Ok(source) => source,
-        Err(error) => {
-            drop(state);
-            return Approval::Refused(error);
-        }
-    };
-    let now = Instant::now();
-    let Some(deadline) = now.checked_add(state.config.request_ttl) else {
-        drop(state);
-        return Approval::Refused(ErrCode::Internal);
-    };
-    let id = match state
-        .queue
-        .enqueue(scope.clone(), key.clone(), now, requested_ttl)
-    {
-        Ok(id) => id,
-        Err(error) => {
-            drop(state);
-            return Approval::Refused(error);
-        }
-    };
-    condvar.notify_all();
-    let approval = loop {
-        match state.queue.state_of(id) {
-            Some(RequestState::Granted) => {
-                break Approval::Granted {
-                    source: Some(source),
-                    request_id: Some(id),
-                };
-            }
-            Some(RequestState::Denied) => {
-                break Approval::Incomplete {
-                    error: ErrCode::Denied,
-                    request_id: id,
-                };
-            }
-            Some(RequestState::TimedOut) => {
-                break Approval::Incomplete {
-                    error: failure_for(&state, id, ErrCode::Timeout),
-                    request_id: id,
-                };
-            }
-            Some(RequestState::Failed) => {
-                break Approval::Incomplete {
-                    error: failure_for(&state, id, ErrCode::Internal),
-                    request_id: id,
-                };
-            }
-            Some(RequestState::Pending | RequestState::Decrypting) => {
-                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                    state.queue.timeout(id, Instant::now());
-                    state.kill_active(id);
-                    condvar.notify_all();
-                    break Approval::Incomplete {
-                        error: failure_for(&state, id, ErrCode::Timeout),
-                        request_id: id,
-                    };
-                };
-                state = wait_state(condvar, state, remaining);
-            }
-            None => {
-                break Approval::Incomplete {
-                    error: ErrCode::Internal,
-                    request_id: id,
-                };
-            }
-        }
-    };
-    drop(state);
-    approval
 }
 
 pub(super) fn dispatch_access(
     shared: &Shared,
     access: &Access,
-    use_: ScopeUse,
-    return_value: bool,
-    force_fresh: bool,
+    action: GrantAction,
     caller: &crate::peer::PeerIdentity,
+    stamp: RegistrationId,
 ) -> Decision {
-    let (scope, key) = match resolve_access(shared, access, caller, use_) {
+    let force_fresh = matches!(action, GrantAction::Authorize);
+    let use_ = if force_fresh {
+        ScopeUse::Capability
+    } else {
+        ScopeUse::Secret
+    };
+    let (scope, key) = match resolve_access(shared, access, caller, use_, stamp) {
         Ok(resolved) => resolved,
-        Err(error) => {
-            return Decision {
-                outcome: Outcome::Failed(error, "request has no usable scope"),
-                scope_kind: None,
-                scope_omp_pid: None,
-                source: None,
-                request_id: None,
-            };
-        }
+        Err(error) => return Decision::new(Outcome::Failed(error, "request has no usable scope")),
     };
     let scope_kind = Some(scope.kind());
     let scope_omp_pid = match &scope {
@@ -175,41 +165,26 @@ pub(super) fn dispatch_access(
     };
     let (outcome, source, request_id) =
         match await_approval(shared, &scope, &key, force_fresh, access.requested_ttl) {
-            Approval::Refused(error) => (Outcome::Failed(error, "request refused"), None, None),
-            Approval::Incomplete { error, request_id } => (
-                Outcome::Failed(error, "approval did not complete"),
-                None,
-                Some(request_id),
+            Err((error, id)) => {
+                let reason = if id.is_some() {
+                    "approval did not complete"
+                } else {
+                    "request refused"
+                };
+                (Outcome::Failed(error, reason), None, id)
+            }
+            Ok(approved) => (
+                Outcome::Grant(GrantReply {
+                    scope,
+                    key,
+                    id: approved.grant,
+                    lock_epoch: approved.lock_epoch,
+                    return_value: matches!(action, GrantAction::Read),
+                    include_ttl: access.requested_ttl.is_some(),
+                }),
+                Some(approved.source),
+                approved.request_id,
             ),
-            Approval::Granted { source, request_id } if return_value => {
-                let (mutex, _) = &**shared;
-                let outcome = lock_state(mutex)
-                    .grants
-                    .lookup(&scope, &key, Instant::now())
-                    .map(|(value, _, _)| value)
-                    .cloned()
-                    .map_or(
-                        Outcome::Failed(ErrCode::Internal, "grant disappeared"),
-                        Outcome::Bytes,
-                    );
-                (outcome, source, request_id)
-            }
-            Approval::Granted { source, request_id } => {
-                // Only worth a lock+lookup when the caller actually asked for a
-                // ttl: the reply stays byte-for-byte "status=granted" otherwise,
-                // matching today's behavior exactly.
-                let ttl_field = access.requested_ttl.and_then(|_| {
-                    let (mutex, _) = &**shared;
-                    lock_state(mutex)
-                        .grants
-                        .remaining_secs(&scope, &key, Instant::now())
-                });
-                let fields = ttl_field.map_or_else(
-                    || "status=granted".to_owned(),
-                    |ttl| format!("status=granted ttl={ttl}"),
-                );
-                (Outcome::Fields(fields), source, request_id)
-            }
         };
     Decision {
         outcome,
@@ -217,5 +192,51 @@ pub(super) fn dispatch_access(
         scope_omp_pid,
         source,
         request_id,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use zeroize::Zeroizing;
+
+    use super::*;
+    use crate::server::registration_tests::{command, fixture};
+
+    #[test]
+    fn retirement_after_resolution_refuses_enqueue_even_if_the_token_reappears() {
+        let (_dir, shared) = fixture();
+        lock_state(&shared.0).queue = crate::requests::Queue::new(crate::requests::QueueLimits {
+            ttl: std::time::Duration::from_millis(5),
+            cooldown: std::time::Duration::ZERO,
+            max_pending_per_scope: 1,
+        });
+        let token = "aa".repeat(32);
+        let registration = format!("REGISTER\tsession=fixture\ttoken={token}\tpid=1");
+        assert!(matches!(command(&shared, &registration), Outcome::Ok));
+        let access = Access {
+            key: "KEY".to_owned(),
+            token_hex: Some(Zeroizing::new(token)),
+            tty: None,
+            requested_ttl: None,
+        };
+        let (scope, key) = resolve_access(
+            &shared,
+            &access,
+            &crate::peer::current_for_test(),
+            ScopeUse::Secret,
+            RegistrationId(1),
+        )
+        .unwrap();
+        assert_eq!(scope, Scope::Session(RegistrationId(1)));
+        assert!(matches!(
+            command(&shared, "UNREGISTER\tsession=fixture"),
+            Outcome::Ok
+        ));
+        assert!(matches!(command(&shared, &registration), Outcome::Ok));
+        assert!(matches!(
+            await_approval(&shared, &scope, &key, false, None),
+            Err((ErrCode::UnknownToken, None))
+        ));
+        assert!(lock_state(&shared.0).queue.is_idle());
     }
 }

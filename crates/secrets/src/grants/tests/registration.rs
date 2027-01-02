@@ -1,95 +1,4 @@
-use std::time::Instant;
-
 use super::*;
-
-#[test]
-#[cfg_attr(miri, ignore)]
-fn replacing_a_session_revokes_its_displaced_token_grants_from_the_table() {
-    // Given: a session and a grant associated with its original token.
-    let mut registry = Registry::default();
-    let mut table = GrantTable::default();
-    let original = token(0xaa);
-    registry
-        .register(Registration {
-            token: original,
-            session: "ses_a".to_owned(),
-            root: crate::peer::current_for_test(),
-        })
-        .unwrap();
-    table.insert(
-        Scope::Session(original),
-        name("K"),
-        secret("v"),
-        Instant::now(),
-        origin("test"),
-        Duration::from_hours(12),
-    );
-
-    // When: the same session identifier is registered with a new token.
-    let displaced = registry
-        .register(Registration {
-            token: token(0xbb),
-            session: "ses_a".to_owned(),
-            root: crate::peer::current_for_test(),
-        })
-        .unwrap();
-    table.revoke_tokens(&displaced);
-
-    // Then: the old token's plaintext grant was removed, not merely hidden.
-    assert!(
-        table.grants.is_empty(),
-        "replacing a session left its displaced token grant in the table"
-    );
-}
-
-#[test]
-#[cfg_attr(miri, ignore)]
-fn re_registering_same_token_keeps_its_grants() {
-    // Re-affirming a session with its own current token -- what the plugin
-    // does to recover a registration the broker lost on restart -- must not
-    // revoke the grants that token already holds. Only a genuine token change
-    // displaces (see the test above); the same token is idempotent.
-    let mut registry = Registry::default();
-    let mut table = GrantTable::default();
-    let token = token(0xaa);
-    registry
-        .register(Registration {
-            token,
-            session: "ses_a".to_owned(),
-            root: crate::peer::current_for_test(),
-        })
-        .unwrap();
-    table.insert(
-        Scope::Session(token),
-        name("K"),
-        secret("v"),
-        Instant::now(),
-        origin("test"),
-        Duration::from_hours(12),
-    );
-
-    // When: the same session re-registers with the identical token.
-    let displaced = registry
-        .register(Registration {
-            token,
-            session: "ses_a".to_owned(),
-            root: crate::peer::current_for_test(),
-        })
-        .unwrap();
-    table.revoke_tokens(&displaced);
-
-    // Then: nothing was displaced and the live grant survived.
-    assert!(
-        displaced.is_empty(),
-        "re-registering a session's own token displaced it"
-    );
-    assert!(
-        table
-            .lookup(&Scope::Session(token), &name("K"), Instant::now())
-            .is_some(),
-        "re-registering a session's own token dropped its grant"
-    );
-}
 
 #[test]
 #[cfg_attr(miri, ignore)]
@@ -124,7 +33,7 @@ fn re_registering_a_live_token_keeps_the_root_it_was_pinned_to() {
     assert_eq!(
         registry
             .registration(&token)
-            .map(|entry| entry.session.clone()),
+            .map(|entry| entry.registration.session.clone()),
         Some("ses_a".to_owned())
     );
 }
@@ -157,7 +66,44 @@ fn refuses_a_token_already_bound_to_another_session() {
     assert_eq!(
         registry
             .registration(&token)
-            .map(|entry| entry.session.clone()),
+            .map(|entry| entry.registration.session.clone()),
         Some("ses_a".to_owned())
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn removing_an_older_row_keeps_a_name_that_already_points_to_its_replacement() {
+    let mut registry = registered();
+    let caller = crate::peer::current_for_test();
+    let stamp = registry.watermark();
+    let registration = Registration {
+        token: token(0xbb),
+        session: "ses_a".to_owned(),
+        root: caller.clone(),
+    };
+    let checked = registry
+        .snapshot_register(&registration, stamp)
+        .unwrap()
+        .map(|target| target.check(&caller));
+    let (replacement, previous) = registry
+        .prepare_register(registration, stamp, checked)
+        .unwrap()
+        .unwrap();
+    assert_eq!(previous, Some(RegistrationId(1)));
+    // Deliberately install first so removing the old row must preserve the
+    // new row's name index.
+    registry.insert(replacement);
+    assert!(registry.remove(RegistrationId(1)).is_some());
+    let checked = registry
+        .snapshot_unregister("ses_a", registry.watermark())
+        .unwrap()
+        .map(|target| target.check(&caller));
+    assert_eq!(
+        registry
+            .removable("ses_a", &caller, registry.watermark(), checked)
+            .unwrap(),
+        Some(RegistrationId(2)),
+        "removing the old row erased the replacement's name"
     );
 }

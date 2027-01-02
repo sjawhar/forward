@@ -32,6 +32,8 @@ client (every other command).
 ### Prerequisites
 
 - Linux x86_64 with a systemd user session (`systemctl --user` works).
+  Linux 6.9 or later guarantees cleanup of the decrypt process group when
+  shutdown must force it to stop.
 - A YubiKey holding the age identity your human-tier files are encrypted to, and
   `~/.config/sops/age/keys.txt` holding your disk age key (agent tier) and the
   YubiKey's `AGE-PLUGIN-YUBIKEY-...` identity line (human tier): the daemon gives

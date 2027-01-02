@@ -3,7 +3,7 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 
 use containment::uid::same_user;
-use proto::{BrokerClient, BrokerResponse, ClientError, PROTOCOL_VERSION};
+use proto::{BrokerClient, BrokerResponse, ClientError, SHORT_PROTOCOL_VERSION};
 use zeroize::Zeroizing;
 
 use super::{BrokerError, Verb};
@@ -127,7 +127,7 @@ fn map_error(error: ClientError, path: &Path, verb: Verb<'_>) -> BrokerError {
             Verb::Hello => BrokerError::Protocol("HELLO timed out".to_owned()),
         },
         ClientError::VersionHandshake => BrokerError::Protocol(format!(
-            "broker did not confirm protocol version {PROTOCOL_VERSION}"
+            "broker did not confirm protocol version {SHORT_PROTOCOL_VERSION}"
         )),
         ClientError::Broker(code) => map_code(code.wire(), verb),
         ClientError::InvalidRequest | ClientError::InvalidResponse => {

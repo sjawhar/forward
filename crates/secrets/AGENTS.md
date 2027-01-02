@@ -15,7 +15,7 @@ work session: one YubiKey touch grants one key to one session, and it stays
 granted until that session ends.
 
 Design rationale, threat model, and accepted residual risks:
-[`docs/design.md`](docs/design.md). **Read it before changing behavior** — most
+[`docs/design.md`](../../docs/design.md). **Read it before changing behavior** — most
 of the non-obvious choices are load-bearing responses to a specific threat
 model, and several "obvious improvements" were already tried and rejected.
 
@@ -26,7 +26,7 @@ client (secrets shim / opencode plugin)
    │  line protocol over <runtime>/secretsd.sock (0600)
    ▼
 secretsd ── grants: (scope, key) → SecretBytes, memory only
-   │        scope = token-verified session | (tty, boot-id) | omp process (`AUTHORIZE` only)
+   │        scope = verified registration ID | terminal instance (tty, boot-id) | omp process (`AUTHORIZE` only)
    └──► sops + age + YubiKey       (blink = physical prompt; touch = authorization)
 ```
 
@@ -62,20 +62,27 @@ filenames in configured `secrets.human.d/` directories are brokered.
 | `src/config.rs` | Source-root configuration, config-path resolution, and root validation. |
 | `crates/hygiene/src/hardening.rs` | `mlockall`, `PR_SET_DUMPABLE=0`, `RLIMIT_CORE=0`. Fail-closed. `src/lib.rs` re-exports it as `hardening` (`pub use hygiene::hardening`). |
 | `src/secret.rs` | `SecretBytes` (zeroize on drop), key-name validation, single-assignment dotenv parse. |
-| `src/decrypt.rs` | Spawns sops, enforces its timeout, kills its process group on cancel, and returns each attempt's stable result. |
+| `src/decrypt.rs` | Runs the hardware probe and sops with a parent-death signal, bounded output, and process-group cleanup. |
+| `src/decrypt/group.rs` | Pre-exec process-group handoff and bounded shutdown signaling through a process descriptor. |
 | `src/decrypt/attempt.rs` | The stable code, label, and retry eligibility for one decrypt attempt. |
 | `src/decrypt/classify.rs` | Reduces sops stderr to a stable label, error code, and retry eligibility. Pure functions over bytes; the child's output never reaches a log. |
 | `src/grants.rs` | Scopes, session registrations, grant table, revocation. |
+| `src/grants/terminal.rs` | The pseudo-terminal instance of a tokenless scope: an `O_PATH` pin of its devpts node, so a later terminal at the same `/dev/pts/N` is a different scope. |
 | `src/requests.rs` | Request state machine, single-flight YubiKey queue, cooldown, the minimum delay before a failed request retries, pending limits. |
 | `src/listing.rs` | The `GRANTS` answer: the secret-grant table, then requests, receipts and capability grants behind a `KIND` header, held to one frame; `no active grants` when none is live. |
 | `src/audit.rs` | Sanitizes values shared by audit-log surfaces, and the tty scope that `secrets grants` writes through it (`Scope::label`). It must leave a real tty path unchanged, since `lists_grant` compares that field with the caller's tty. |
-| `src/server.rs` | Three connection lanes, per-connection `handle` (peer uid gate, pinning, dispatch), audit line. |
+| `src/server.rs` | Shared daemon state and the exact-registration retirement transaction. |
+| `src/server/admission.rs` | Level-triggered readiness, first-frame slots, short-worker handoff, descriptor and listener-watch backoff, and the lease retirement wake. |
+| `src/server/lease.rs` | Protocol-5 lease opening, exact descriptor watches and retirement before replacement acknowledgement. |
 | `src/server/listener.rs` | Creating or adopting the listening socket; proving its node is owner-only (`0600`); the peer uid gate that rests on that proof. |
 | `src/server/dispatch.rs` | Protocol-op routing and request/response decisions. |
 | `src/server/approval.rs` | The approval wait lifecycle and the final error after expiry. |
 | `src/server/approval/access.rs` | Parses request access data and resolves token, terminal, or capability omp scopes. |
-| `src/server/worker.rs` | The single approval worker: dequeues work and logs each decrypt attempt. |
-| `src/server/worker/attempt.rs` | Completes an attempt: verifies scope liveness, inserts grants, or retries and records the last failure. |
+| `src/server/worker.rs` | Approval worker, launch permission and hardware-slot ownership through cleanup. |
+| `src/server/reply.rs` | Final authority validation, nonblocking reply delivery, and the plaintext byte count for `GET` audits. |
+| `src/server/maintenance.rs` | Approval expiry, heartbeat and confirmed-reap retirement. |
+| `src/server/worker/validation.rs` | Bounded tokenless liveness checks and reservation expiry. |
+| `src/server/worker/attempt.rs` | Installs grants or records hardware failures and schedules eligible retries. |
 | `src/peer.rs` | `identify`: pins a peer through `PinnedPeer` (`SO_PEERPIDFD` pinning and the `/proc` ancestry walk, `crates/containment/src/pinned.rs`), re-exported as `PeerIdentity`. |
 | `src/store.rs` | Human-tier ciphertext discovery, descriptor opens, and `FileIdentity` snapshots used to invalidate stale grants. |
 | `src/client/` | The client half of the binary. See `src/client/AGENTS.md`. |
@@ -84,13 +91,13 @@ filenames in configured `secrets.human.d/` directories are brokered.
 
 | Task | Go to |
 |---|---|
-| Change how a request is authorized | `Registry::resolve`, `src/grants/registry.rs`; `resolve_access`, `src/server/approval/access.rs` |
+| Change how a request is authorized | `resolve_access`, `src/server/approval/access.rs` |
 | Change ancestry / peer identity | `PinnedPeer::from_stream` and `PinnedPeer::descends_from`, `crates/containment/src/pinned.rs`; `identify`, `src/peer.rs` |
-| Change who may claim or release a session identifier | `claim_allowed`, `Registry::register`, `Registry::unregister`, `src/grants/registry.rs`; the refusal is `refused`, `src/server/dispatch/control.rs` |
-| Change which peers may connect at all | `assert_owner_only`, `src/server/listener.rs`; the peer uid gate in `handle`, `src/server.rs`, through `same_user`, `crates/containment/src/uid.rs`; the rationale is `docs/design.md` "Requests from other-UID peers" |
+| Change who may claim or release a session identifier | `Registry::prepare_register` and `Registry::removable`, `src/grants/registry/claim.rs`; the refusal is `refused`, `src/server/dispatch/control.rs` |
+| Change which peers may connect at all | `assert_owner_only`, `src/server/listener.rs`; the peer uid gate in `Admission::accept`, `src/server/admission/accept.rs`, through `same_user`, `crates/containment/src/uid.rs`; the rationale is `docs/design.md` "Requests from other-UID peers" |
 | Add or change a protocol op | `Request` and `parse_request`, `src/proto/request.rs`; `src/proto/response.rs` |
 | Change source-root configuration | `Sources::config_path` and `Sources::load`, `src/config.rs` |
-| Change what the audit line records | the `request handled` line in `handle`, `src/server.rs`, and its context from `audit_context` beside it; sanitization in `sanitize_audit_value`, `src/audit.rs` |
+| Change what the audit line records | the `request handled` line in `handle_short`, `src/server/connection.rs`, and its context from `audit_context` beside it; sanitization in `sanitize_audit_value`, `src/audit.rs` |
 | Change how sops is invoked | `src/decrypt.rs`; attempt outcomes in `src/decrypt/attempt.rs`; failure classes in `src/decrypt/classify.rs` |
 | Change how the runtime directory is resolved | `resolveRuntimeDir`, `opencode/plugins/secretsd.ts`; `SocketPath::resolve` and `runtime_dir`, `crates/proto/src/client.rs` |
 | Change which socket either half connects to | `resolveSocketPath`, `opencode/plugins/secretsd.ts`; `BrokerClient::from_environment`, `crates/proto/src/client.rs` |
@@ -142,7 +149,7 @@ of them is a bug even if tests pass:
    allocate a pty. The same rule governs the registry itself: once a live
    process holds a session, only it or one of its descendants may bind a
    different token to that session identifier or `UNREGISTER` it
-   (`Registry::register` and `Registry::unregister`, `src/grants/registry.rs`).
+   (`Registry::prepare_register` and `Registry::removable`, `src/grants/registry/claim.rs`).
    Without that, any same-uid process could name a live session and displace
    it, leaving the victim answering `UNKNOWN_TOKEN` with no error of its own —
    dispatch://INFRA-1644. This contains callers outside the session tree;
@@ -154,7 +161,7 @@ of them is a bug even if tests pass:
 cargo +nightly fmt --all -- --check   # nightly: imports_granularity, group_imports
 cargo clippy --all-targets --all-features -- -D warnings
 cargo nextest run --all-targets --all-features --workspace
-cargo +nightly miri nextest run --all-features -E 'test(/^(capability_grants|capability|config|grants|proto|receipts|requests|secret|client)::tests::/)'
+MIRIFLAGS='-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check' cargo +nightly miri nextest run --all-features -p secrets -E 'test(/^(capability_grants|capability|config|grants|proto|receipts|requests|secret|client)::tests::/)'
 cargo machete && cargo deny check all
 bun install --frozen-lockfile && bun run test:secretsd-plugin
 (cd omp && bun install --frozen-lockfile && bun run test:secretsd-omp-extension)
@@ -227,13 +234,12 @@ applies `UNREGISTER`, processes in that tree that read the old token
 before unlink can still use it until the daemon restarts, subject to grant
 expiry or revocation.
 
-Version 3.8.14 displaced the old registration when `/restart` registered
-under the same name. A late `UNREGISTER` could therefore remove the
-replacement. Per-anchor names prevent that late removal and end
-same-name displacement. The planned protocol version 5 ties registration
-to a live connection, which closes on exec or process death. A late
-command affects only its old connection. The daemon ends the registration
-without client-side retirement.
+Per-anchor names keep delayed legacy commands that arrive after a replacement
+from targeting that anchor. The daemon also refuses a legacy command for a
+registration newer than the accepted connection. Oh My Pi and OpenCode use
+protocol 4. The daemon also serves protocol 5, which binds a registration to
+one connection and its pinned owner. See [Connection leases](../../docs/design.md#connection-leases)
+for the wire and descriptor contract.
 
 The wire protocol is the contract between client and daemon: it carries a
 version in the handshake, and a mismatch must fail loudly rather than degrade.

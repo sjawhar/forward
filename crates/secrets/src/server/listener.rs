@@ -13,6 +13,7 @@ use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd};
 use std::os::unix::net::UnixListener;
 use std::path::Path;
 
+use nix::fcntl::{FcntlArg, FdFlag, fcntl};
 use nix::sys::socket::sockopt::{AcceptConn, SockType as SocketType};
 use nix::sys::socket::{SockType, UnixAddr, getsockname, getsockopt};
 use nix::sys::stat::{Mode, SFlag, fstat, stat, umask};
@@ -85,6 +86,7 @@ pub(super) fn listener(config: &Config) -> std::io::Result<UnixListener> {
         // verifies its socket type, listening state, and owner-only node before adoption.
         let fd = unsafe { BorrowedFd::borrow_raw(3) };
         validate_activated_listener(fd)?;
+        fcntl(fd, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))?;
         // SAFETY: the borrowed fd was validated above and ownership transfers once
         // into the resulting listener, which closes it exactly once on drop.
         return Ok(unsafe { UnixListener::from_raw_fd(3) });

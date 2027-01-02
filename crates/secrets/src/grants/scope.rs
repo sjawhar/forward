@@ -1,6 +1,6 @@
 use std::fmt;
 
-use super::SessionToken;
+use super::{RegistrationId, Terminal};
 use crate::audit::sanitize_audit_value;
 
 /// What a grant belongs to.
@@ -8,13 +8,15 @@ use crate::audit::sanitize_audit_value;
 #[non_exhaustive]
 pub enum Scope {
     /// A harness session proven by its token.
-    Session(SessionToken),
+    Session(RegistrationId),
     /// A human at an interactive terminal.
     Tty {
-        /// Controlling terminal device path.
+        /// Submitted terminal path, retained for scope labels.
         tty: String,
         /// Kernel boot identity captured when the daemon started.
         boot_id: String,
+        /// The pseudo-terminal at that path when the request was resolved.
+        instance: Terminal,
     },
     /// An omp process identified by its kernel pid and start time.
     Omp {
@@ -38,6 +40,23 @@ pub enum ScopeKind {
 }
 
 impl Scope {
+    pub(crate) fn tokenless_active(&self) -> bool {
+        match self {
+            Self::Session(_) => true,
+            Self::Tty { instance, .. } => instance.is_live(),
+            Self::Omp { pid, start } => {
+                containment::omp::OmpProcess::new(*pid, *start).is_running()
+            }
+        }
+    }
+
+    pub(crate) const fn registration(&self) -> Option<RegistrationId> {
+        match self {
+            Self::Session(id) => Some(*id),
+            Self::Tty { .. } | Self::Omp { .. } => None,
+        }
+    }
+
     /// Classify this scope.
     pub const fn kind(&self) -> ScopeKind {
         match self {

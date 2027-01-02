@@ -7,6 +7,7 @@
 
 use zeroize::Zeroize;
 
+use super::{AttemptError, RetryKind};
 use crate::proto::ErrCode;
 
 /// Known sops/age failure signatures, matched against lowercased stderr.
@@ -48,14 +49,8 @@ pub(super) fn classify_sops_stderr(stderr: &[u8]) -> &'static str {
     label
 }
 
-/// Labels that mean the hardware could not be reached, rather than a fault in
-/// the request or the ciphertext.
-///
-/// The reachability probe only sees whether the PC/SC socket exists, so a live
-/// socket whose far end is dead -- a stale pcscd tunnel is the common case --
-/// gets all the way to sops before failing. Reporting `Internal` there tells the
-/// caller to go read the daemon's log about spawning sops, when the actionable
-/// fact is that the key is unreachable.
+/// Labels that mean sops could not reach the hardware, even when the
+/// reachability probe passed.
 const UNREACHABLE_FAILURE_LABELS: &[&str] = &["yubikey-plugin-error", "pcsc-communication-error"];
 
 /// Labels that mean the key was reachable but nobody touched it.
@@ -66,19 +61,15 @@ const UNREACHABLE_FAILURE_LABELS: &[&str] = &["yubikey-plugin-error", "pcsc-comm
 /// no approval happened -- so both must say so instead of blaming sops.
 const UNTOUCHED_FAILURE_LABELS: &[&str] = &["yubikey-stanza-undecryptable"];
 
-/// Labels whose hardware failures may resolve when the next touch window opens.
-pub(super) fn retryable_failure(label: &str) -> bool {
-    UNREACHABLE_FAILURE_LABELS.contains(&label) || UNTOUCHED_FAILURE_LABELS.contains(&label)
-}
-
-pub(super) fn failure_code(label: &str) -> ErrCode {
-    if UNREACHABLE_FAILURE_LABELS.contains(&label) {
-        ErrCode::YubikeyUnreachable
+pub(super) fn sops_failure(label: &'static str) -> AttemptError {
+    let (code, retry) = if UNREACHABLE_FAILURE_LABELS.contains(&label) {
+        (ErrCode::YubikeyUnreachable, RetryKind::SopsTransport)
     } else if UNTOUCHED_FAILURE_LABELS.contains(&label) {
-        ErrCode::Timeout
+        (ErrCode::Timeout, RetryKind::MissedTouch)
     } else {
-        ErrCode::Internal
-    }
+        (ErrCode::Internal, RetryKind::Never)
+    };
+    AttemptError { code, retry, label }
 }
 
 #[cfg(test)]
@@ -124,12 +115,14 @@ mod tests {
         assert_eq!(classify_sops_stderr(wrapped), "yubikey-plugin-error");
         assert_eq!(classify_sops_stderr(raw), "pcsc-communication-error");
         for stderr in [wrapped.as_slice(), raw.as_slice()] {
+            let failure = sops_failure(classify_sops_stderr(stderr));
             assert_eq!(
-                failure_code(classify_sops_stderr(stderr)),
+                failure.code,
                 ErrCode::YubikeyUnreachable,
                 "a caller told to inspect journalctl for a sops spawn failure cannot act; \
                  an unreachable key is actionable"
             );
+            assert_eq!(failure.retry, RetryKind::SopsTransport);
         }
 
         // A touch that never landed is an approval that did not happen, not an
@@ -141,12 +134,14 @@ mod tests {
             ),
             "yubikey-stanza-undecryptable"
         );
+        let missed_touch = sops_failure("yubikey-stanza-undecryptable");
         assert_eq!(
-            failure_code("yubikey-stanza-undecryptable"),
+            missed_touch.code,
             ErrCode::Timeout,
             "a missed touch must tell the caller to wait for the human, not to read \
              the daemon's log about spawning sops"
         );
+        assert_eq!(missed_touch.retry, RetryKind::MissedTouch);
 
         // Everything genuinely unexplained stays Internal.
         for label in [
@@ -158,7 +153,9 @@ mod tests {
             "unclassified",
             "stderr-unreadable",
         ] {
-            assert_eq!(failure_code(label), ErrCode::Internal, "{label}");
+            let failure = sops_failure(label);
+            assert_eq!(failure.code, ErrCode::Internal, "{label}");
+            assert_eq!(failure.retry, RetryKind::Never, "{label}");
         }
     }
 }

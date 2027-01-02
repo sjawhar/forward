@@ -6,10 +6,12 @@
 use std::time::Instant;
 
 use crate::capability::Capability;
+use crate::grants::RegistrationId;
 
 struct Entry {
     cap: Capability,
     deadline: Instant,
+    origin: Option<RegistrationId>,
 }
 
 impl Entry {
@@ -40,11 +42,35 @@ impl std::fmt::Debug for CapabilityGrantTable {
 
 impl CapabilityGrantTable {
     /// Record a redeemed capability until the broker's authoritative deadline.
-    pub(crate) fn insert(&mut self, cap: Capability, deadline: Instant) -> usize {
-        self.entries.push(Entry { cap, deadline });
+    pub(crate) fn reserve(
+        &mut self,
+        cap: Capability,
+        deadline: Instant,
+        origin: Option<RegistrationId>,
+    ) -> usize {
+        self.entries.push(Entry {
+            cap,
+            deadline,
+            origin,
+        });
         self.entries.len().saturating_sub(1)
     }
 
+    #[cfg(test)]
+    pub(crate) fn insert(&mut self, cap: Capability, deadline: Instant) -> usize {
+        self.reserve(cap, deadline, None)
+    }
+
+    pub(crate) fn remove(&mut self, index: usize) {
+        self.entries.swap_remove(index);
+    }
+
+    pub(crate) fn retire(&mut self, ids: &[RegistrationId]) {
+        self.entries
+            .retain(|entry| entry.origin.is_none_or(|id| !ids.contains(&id)));
+    }
+
+    #[cfg(test)]
     /// Return the broker-owned remaining lifetime for the just-recorded grant.
     pub(crate) fn remaining_secs(&self, index: usize, now: Instant) -> Option<u64> {
         self.entries.get(index)?.remaining_secs(now)
@@ -118,9 +144,31 @@ mod tests {
         let entry = Entry {
             cap: browser(),
             deadline,
+            origin: None,
         };
 
         assert_eq!(entry.remaining_secs(now), Some(1));
         assert_eq!(entry.remaining_secs(deadline), None);
+    }
+
+    #[test]
+    fn an_unsorted_retirement_removes_each_matching_capability() {
+        let now = Instant::now();
+        let deadline = now.checked_add(Duration::from_secs(1)).unwrap();
+        let mut grants = CapabilityGrantTable::default();
+        let first = RegistrationId(1);
+        let second = RegistrationId(2);
+        for origin in [first, second] {
+            grants.reserve(browser(), deadline, Some(origin));
+        }
+        grants.insert(Capability::parse("survivor").unwrap(), deadline);
+        grants.retire(&[second, first]);
+        assert!(
+            grants
+                .live(now)
+                .map(|(cap, _)| cap.as_str())
+                .eq(["survivor"]),
+            "an unsorted retirement retained a retired capability"
+        );
     }
 }
