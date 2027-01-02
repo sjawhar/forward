@@ -917,19 +917,58 @@ function omitWhileSignalling(ledger: HolderLedger, parent: number, child: number
 }
 
 /// Drive the owner's re-key as omp does for /new, /resume and /fork: one
-/// `session_switch` with the new id, and a `ui` that keeps what it is told.
+/// `session_switch` with the new id, and a `ui` whose notice widget this
+/// returns.
 async function switchWithNotes(
 	handlers: Record<string, FakeHandler>,
 	reason: "new" | "resume" | "fork",
 	sessionID: string,
 ): Promise<string[]> {
 	const notes: string[] = [];
+	const setWidget = (_key: string, lines: string[] | undefined) => notes.splice(0, notes.length, ...(lines ?? []));
 	await handlers.session_switch(
 		{ type: "session_switch", reason, previousSessionFile: undefined },
-		{ sessionManager: { getSessionId: () => sessionID }, ui: { notify: (message: string) => notes.push(message) } },
+		{ hasUI: true, sessionManager: { getSessionId: () => sessionID }, ui: { setWidget } },
 	);
 	return notes;
 }
+
+test("a re-key's notices show in a widget, which the next re-key replaces and the person's next input takes away", async () => {
+	setup();
+	fakeBroker(process.env.SECRETSD_SOCK as string);
+	humanTierGate.humanKeys = async () => new Set(["HUMAN_FIXTURE_KEY"]);
+	const owner = await mountSession("root-session");
+	const holder = () => spawnFixture({ SECRETSD_SESSION_TOKEN_FILE: currentAnchor().state.tokenFile, HUMAN_FIXTURE_KEY: "synthetic" });
+	const notified: string[] = [];
+	let widget: string[] | undefined;
+	const ctx = (id: string) => ({
+		hasUI: true,
+		sessionManager: { getSessionId: () => id },
+		ui: { notify: (message: string) => notified.push(message), setWidget: (_key: string, lines: string[] | undefined) => (widget = lines) },
+	});
+	const reKey = (reason: string, id: string) => owner.handlers.session_switch({ type: "session_switch", reason, previousSessionFile: undefined }, ctx(id));
+	const input = (source: string) => owner.handlers.input({ type: "input", text: "hi", source }, ctx("any"));
+
+	const first = holder();
+	await reKey("resume", "session-b");
+	expect(await ended(first)).toBe(true);
+	// omp 19.9 redraws the transcript after a /new or /resume switch, which drops a notify line.
+	expect(notified).toEqual([]);
+	expect(widget).toEqual([expect.stringContaining(`pid ${first.pid}`)]);
+	await input("extension");
+	expect(widget).toEqual([expect.stringContaining(`pid ${first.pid}`)]);
+
+	await reKey("fork", "session-b-fork");
+	expect(widget).toBeUndefined();
+
+	const second = holder();
+	await reKey("new", "session-c");
+	expect(await ended(second)).toBe(true);
+	expect(widget).toEqual([expect.stringContaining(`pid ${second.pid}`)]);
+	await input("interactive");
+	expect(widget).toBeUndefined();
+	expect(notified).toEqual([]);
+});
 
 test("a re-key stops each process holding a human-tier key under the retired identity, with its group, and nothing else", async () => {
 	setup();
