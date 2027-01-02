@@ -2230,6 +2230,52 @@ test("a new process that names a retired token file and holds no key stops only 
 	expect(children().filter(running).length).toBe(children().length);
 });
 
+test("in the fallback, a process that names a retired token file and holds no key counts as a holder only in omp's tree with none of omp's helpers above it", async () => {
+	// Every list failed, so no human-tier name is known, and an in-tree
+	// process of the retired identity is the fallback's holder. Beside it, a
+	// keyless process of that identity outside omp's tree starts a child
+	// every 50 ms, as a language server in omp's daemon starts builds; and
+	// omp's daemon, in the tree, runs a keyless language server.
+	const dir = root();
+	const [retired, started, pidFile, script] = [join(dir, "retired.token"), join(dir, "started"), join(dir, "builder"), join(dir, "daemon.py")];
+	const holder = spawnFixture({ SECRETSD_SESSION_TOKEN_FILE: retired }, { script: "exec sleep 300" });
+	const launcher = spawnFixture(
+		{ SECRETSD_SESSION_TOKEN_FILE: retired },
+		{ script: `setsid sh -c 'echo "$$" > ${pidFile}; while :; do sleep 300 & echo "$!" >> ${started}; sleep 0.05; done' &` },
+	);
+	writeFileSync(script, ["import ctypes, signal, subprocess", 'ctypes.CDLL(None).prctl(15, b"omp daemon", 0, 0, 0)', 'subprocess.Popen(["sleep", "300"])', "while True: signal.pause()"].join("\n"));
+	const daemon = spawnFixture({ SECRETSD_SESSION_TOKEN_FILE: retired }, { script: `exec python3 ${script}` });
+	expect(await ended(launcher)).toBe(true);
+	expect(await eventually(() => existsSync(started) && readFileSync(pidFile, "utf8").trim() !== "")).toBe(true);
+	const builder = Number(readFileSync(pidFile, "utf8"));
+	try {
+		const server = await childOf(daemon.pid);
+		expect(await eventually(() => rowOf(daemon.pid).helper && readFileSync(`/proc/${server}/cmdline`, "utf8") === "sleep\u0000300\u0000")).toBe(true);
+		expect(descendantsOf(process.pid)).not.toContain(builder);
+		const children = () => readFileSync(started, "utf8").split("\n").filter(Boolean).map(Number);
+		const before = children().length;
+		humanTierGate.humanKeys = async () => ({ error: "synthetic list failure" });
+		const ledger = newHolderLedger();
+		ledger.retired.add(retired);
+		ledger.listError = "synthetic list failure at session start";
+		const stop = await stopRetiredHolders(ledger);
+		expect(stop.fallback).toBe(true);
+		// Children started while the stop looked again.
+		expect(children().length).toBeGreaterThan(before);
+		expect(stop.processes).toEqual([holder.pid]);
+		expect(stop.unresolved).toEqual([]);
+		expect(await ended(holder)).toBe(true);
+		expect([running(builder), running(daemon.pid), running(server)]).toEqual([true, true, true]);
+		expect(children().filter(running).length).toBe(children().length);
+	} finally {
+		try {
+			process.kill(-builder, "SIGKILL");
+		} catch {
+			// Already gone.
+		}
+	}
+});
+
 test("a holder that leaves omp's tree while the list runs is still stopped", async () => {
 	setup();
 	fakeBroker(process.env.SECRETSD_SOCK as string);
@@ -3856,6 +3902,26 @@ test.each([
 	});
 	expect(stop.processes).toEqual([holder]);
 	expect([table.has(helper), table.has(child)]).toEqual([true, true]);
+	expect([stop.unresolved, stop.hidden]).toEqual([[], []]);
+});
+
+test("a holder under one of omp's helpers stops with what runs under it", async () => {
+	// omp's daemon runs a holder of the retired identity, which runs a
+	// process that holds no key. A helper keeps the stop only from what runs
+	// under it up to a process the stop ends.
+	const [helper, holder, child] = [17_033_001, 17_033_002, 17_033_003];
+	const table = new Map<number, TableProcess>([
+		[helper, { parent: process.pid, env: tableHolder, name: "omp daemon" }],
+		[holder, { parent: helper, env: tableHolder }],
+		[child, { parent: holder, env: ["SECRETSD_SESSION_TOKEN_FILE=/fixture/retired"] }],
+	]);
+	const stop = await stopOverTable(table, {
+		onSignal(pid) {
+			endProcess(table, pid);
+		},
+	});
+	expect(stop.processes).toEqual([holder, child]);
+	expect(table.has(helper)).toBe(true);
 	expect([stop.unresolved, stop.hidden]).toEqual([[], []]);
 });
 

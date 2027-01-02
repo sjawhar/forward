@@ -716,7 +716,10 @@ export function signalSame(row: ProcessRow, signal: NodeJS.Signals): boolean {
 /// call fails and no key leaks. The session moves to a server under the next
 /// token file only when it reconnects (a tool call that fails before its
 /// request is sent, a lost link, or `/mcp reconnect`), which builds the spec
-/// from this process's environment again.
+/// from this process's environment again. A value omp's config takes from a
+/// `!command` (an MCP stdio `env` value or an http header such as
+/// `!secrets get KEY`) is held by omp itself, which uses it again until a
+/// reconnect or `/mcp reload` runs the command again; no stop reaches it.
 ///
 /// The scope is processes this omp started: its descendants, and any process
 /// whose initial environment names a token file in `retired`. Only this tree
@@ -731,22 +734,23 @@ export function signalSame(row: ProcessRow, signal: NodeJS.Signals): boolean {
 /// of omp's own helper processes (its name begins `omp `, such as omp's
 /// daemon, `omp daemon`), which keeps the environment of the session that
 /// started it, so names that session's token file, and serves every session:
-/// what runs under one stops only for what it shows itself, and a group one
-/// leads is not a holder's group. Within that scope a holder is a process
-/// with a variable named after a human-tier key (every name a `secrets list`
-/// in this process reported, so a key removed from the catalog since still
-/// counts). A process whose environment cannot be read (one that made itself
-/// non-dumpable, such as `sudo`, `forward port` or gpg-agent) shows nothing:
-/// it stops under a stopping process or with a holder's group; otherwise, if
-/// it is a descendant of this uid that runs under no process naming a token
-/// file not retired, the stop reports it in `hidden` and does not signal it.
+/// what runs under one stops only for what it shows itself, up to a process
+/// the stop ends, and a group one leads is not a holder's group. Within that
+/// scope a holder is a process with a variable named after a human-tier key
+/// (every name a `secrets list` in this process reported, so a key removed
+/// from the catalog since still counts). A process whose environment cannot
+/// be read (one that made itself non-dumpable, such as `sudo`, `forward port`
+/// or gpg-agent) shows nothing: it stops under a stopping process or with a
+/// holder's group; otherwise, if it is a descendant of this uid that runs
+/// under no process naming a token file not retired, the stop reports it in
+/// `hidden` and does not signal it.
 ///
 /// The stop waits up to `holderTimeouts.listMs` for the list owner session
 /// start began. When every list succeeded and none named a human-tier key, it
 /// treats the catalog as holding none and stops nothing; a key added and
 /// removed between two lists escapes it. When no list named one and a list
 /// failed or did not finish, every descendant naming a retired token file is a
-/// holder too.
+/// holder too, unless a helper runs above it.
 ///
 /// Each holder stops with its descendants. A holder whose process group this
 /// tree made (the group's leader is in the scope, or the holder is a
@@ -891,8 +895,40 @@ export async function stopRetiredHolders(ledger: HolderLedger, retired: Readonly
 	};
 	const holdsKey = (environ: string[]) => environ.some((entry) => ledger.humanKeys.has(entry.slice(0, Math.max(entry.indexOf("="), 0))));
 	// What a process shows itself that makes it a holder: a human-tier key;
-	// in the fallback, a retired token file.
-	const evidence = (environ: string[]) => holdsKey(environ) || (fallback && retiredMarker(environ));
+	// in the fallback, a retired token file, if `owned` answers that the
+	// process runs in omp's tree with none of omp's helpers above it
+	// (`ownedNow`). A process outside it that names a retired token file,
+	// such as a build a language server in omp's daemon starts, holds only
+	// what its parent gave it.
+	const evidence = (environ: string[], owned: () => boolean) => holdsKey(environ) || (fallback && retiredMarker(environ) && owned());
+	// Whether the process `pid` names, started at `start`, runs in omp's tree
+	// now with none of omp's helpers above it: a helper serves every session,
+	// as the omp walk of `containment` stops at one. The walk reads each
+	// `stat` synchronously and checks, after each read of a parent, that the
+	// process below still has it; a parent that ended meanwhile starts the
+	// walk again, up to `PROC_TRIES` walks. A walk it cannot settle, or a
+	// read that fails, answers no.
+	const ownedNow = (pid: number, start: string): boolean => {
+		try {
+			for (let walks = 0; walks < PROC_TRIES; walks++) {
+				let below = readRowNow(pid);
+				if (below?.start !== start) return false;
+				for (const passed = new Set<number>(); !passed.has(below.pid); ) {
+					passed.add(below.pid);
+					if (below.ppid === process.pid) return true;
+					if (below.ppid <= 1) return false;
+					const above = readRowNow(below.ppid);
+					const again = above && readRowNow(below.pid);
+					if (!above || again?.start !== below.start || again.ppid !== above.pid) break;
+					if (above.helper) return false;
+					below = above;
+				}
+			}
+		} catch {
+			// A read that says nothing of the process.
+		}
+		return false;
+	};
 	// Each process whose latest read the stop checked named a token file not
 	// retired, by `${pid}:${start}`. A process can exec under another
 	// identity, so a later read that names a retired token file, or none,
@@ -912,7 +948,9 @@ export async function stopRetiredHolders(ledger: HolderLedger, retired: Readonly
 	// Each of omp's own helper processes the stop read, by `${pid}:${start}`.
 	// The stop never signals one: omp's daemon keeps the environment of the
 	// session that started it and serves every session. What runs under one
-	// counts as under one in `foreign`.
+	// stops only for what it shows itself, up to a process the stop ends:
+	// the walk up in `foreignAbove` stops at a helper only below such a
+	// process, so a holder under omp's daemon stops with what runs under it.
 	const helpers = new Set<string>();
 	// Records `row` in `helpers` if it is a helper; returns whether it is.
 	const helperRow = (row: ProcessRow) => {
@@ -920,8 +958,8 @@ export async function stopRetiredHolders(ledger: HolderLedger, retired: Readonly
 		return row.helper;
 	};
 	// Whether `key` keeps the stop from a child it starts, by its own record:
-	// it is in `helpers` or `foreign`, or in `spared` and not in `changed`.
-	const shields = (key: string) => helpers.has(key) || foreign.has(key) || (spared.has(key) && !changed.has(key));
+	// it is in `foreign`, or in `spared` and not in `changed`.
+	const shields = (key: string) => foreign.has(key) || (spared.has(key) && !changed.has(key));
 	// Whether a parent the stop read `key` under, or one above it in turn,
 	// `shields` it. A pid reused between two reads could close a loop of
 	// parents, so each counts once.
@@ -1025,7 +1063,7 @@ export async function stopRetiredHolders(ledger: HolderLedger, retired: Readonly
 		const named = marker !== undefined && retired.has(marker);
 		if ((marker !== undefined && !named) || (!inTree && !named)) return;
 		scope.set(pid, row);
-		if (holdsKey(shown) || (fallback && inTree && named)) holders.push(row);
+		if (evidence(shown, () => inTree && ownedNow(pid, row.start))) holders.push(row);
 	};
 	const seen = new Set([...entries.filter((entry) => /^\d+$/.test(entry)).map(Number), ...tree.keys()]);
 	// Up to `PROC_TRIES` rounds, `HOLDER_POLL_MS` apart.
@@ -1080,6 +1118,8 @@ export async function stopRetiredHolders(ledger: HolderLedger, retired: Readonly
 		for (let walks = 0; walks < PROC_TRIES; walks++) {
 			let below = await readRow(row.pid);
 			if (below?.start !== row.start) return false;
+			// Whether the walk passed a process the stop ends.
+			let ending = false;
 			while (below.ppid > 1 && below.ppid !== process.pid) {
 				const above = await readRow(below.ppid);
 				const environ = above && (await environOf(above));
@@ -1090,6 +1130,10 @@ export async function stopRetiredHolders(ledger: HolderLedger, retired: Readonly
 					spared.add(keyOf(row));
 					return true;
 				}
+				// One of omp's helpers keeps the stop from what runs under it
+				// below a process the stop ends.
+				if (helpers.has(keyOf(above)) && !ending) return true;
+				if (tracked.get(above.pid)?.start === above.start) ending = true;
 				// No bytes: `above` may exec under such a token file.
 				if (environ === "empty") break;
 				below = above;
@@ -1136,7 +1180,7 @@ export async function stopRetiredHolders(ledger: HolderLedger, retired: Readonly
 			if (under || named) pending.set(key, { row, look: looks, under });
 			return undefined;
 		}
-		if (under || first.under || (Array.isArray(environ) && evidence(environ))) return row;
+		if (under || first.under || (Array.isArray(environ) && evidence(environ, () => ownedNow(row.pid, row.start)))) return row;
 		if (environ === "unreadable" && (await realUid(row.pid)) === uid) hidden.set(key, row);
 		return undefined;
 	};
@@ -1235,7 +1279,7 @@ export async function stopRetiredHolders(ledger: HolderLedger, retired: Readonly
 					const marker = Array.isArray(environ) ? markerOf(environ) : undefined;
 					// What it shows itself. An environment it cannot read shows
 					// nothing.
-					const shows = Array.isArray(environ) && evidence(environ);
+					const shows = Array.isArray(environ) && evidence(environ, () => ownedNow(row.pid, row.start));
 					const takes =
 						!helpers.has(keyOf(row)) &&
 						environ !== "gone" &&
@@ -1340,7 +1384,7 @@ export async function stopRetiredHolders(ledger: HolderLedger, retired: Readonly
 					environ !== "gone" &&
 					readRowNow(first.row.pid)?.start === first.row.start &&
 					(marker === undefined || retired.has(marker)) &&
-					(first.under || !Array.isArray(environ) || evidence(environ))
+					(first.under || !Array.isArray(environ) || evidence(environ, () => ownedNow(first.row.pid, first.row.start)))
 				);
 			} catch {
 				return true;
@@ -1356,7 +1400,13 @@ export async function stopRetiredHolders(ledger: HolderLedger, retired: Readonly
 		try {
 			const start = readRowNow(pid)?.start;
 			const environ = readEnvironNow(pid);
-			return start !== undefined && Array.isArray(environ) && retiredMarker(environ) && evidence(environ) && readRowNow(pid)?.start === start;
+			return (
+				start !== undefined &&
+				Array.isArray(environ) &&
+				retiredMarker(environ) &&
+				evidence(environ, () => ownedNow(pid, start)) &&
+				readRowNow(pid)?.start === start
+			);
 		} catch {
 			return false;
 		}

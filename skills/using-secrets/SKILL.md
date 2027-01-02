@@ -105,7 +105,11 @@ are:
   session reconnects to it (a tool call that fails, or `/mcp reconnect`); until then its
   `secrets` call fails. Each key such a server reads needs a fresh grant in the new session,
   which servers that read the same key share. Any other stopped process stays stopped.
-  `secrets lock` does not stop such processes.
+  `secrets lock` does not stop such processes. A value an MCP config takes from a `!command`
+  (a stdio `env` value or an http header such as `!secrets get KEY`) is different: omp keeps
+  it until a reconnect or `/mcp reload` and uses it again in the new session, with no grant.
+  Run such a server as `secrets KEY -- <server>` instead, so that it reads the key only
+  through a grant.
 - **`secrets lock` ran.** It wipes every grant on the daemon, for every session, on purpose.
 - **The key's backing file was edited or rotated.** The daemon invalidates a grant the moment
   the ciphertext it decrypted changes; the next request needs a fresh touch.
