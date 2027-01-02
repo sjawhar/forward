@@ -612,6 +612,10 @@ request → pending → decrypting → granted ──(session end | lock | its o
     seconds (omp gives a handler 30); then it gives only a notice that the
     stop goes on. If the broker is down, the next request registers the next
     identity.
+  - The stop's notices show in a widget until the person's next input, and
+    each switch replaces it: omp 19.9 redraws the transcript after a `/new`
+    or `/resume` switch, which drops a notice line. Without a UI they go to
+    stderr.
   - An MCP server that omp starts again runs under the next identity only
     when it starts from this process's environment: at once in omp v18;
     in omp 19.9, whose MCP host never restarts a unit, only when the

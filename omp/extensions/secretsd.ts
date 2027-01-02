@@ -1546,6 +1546,23 @@ export default function secretsdOmpExtension(pi: ExtensionAPI) {
 		refreshBrokerIdentity();
 	});
 
+	// A re-key's notices show in a widget until the person's next input: omp
+	// 19.9 redraws the transcript after a /new or /resume switch, which drops
+	// a notify line.
+	let switchNotices: string[] = [];
+	const showSwitchNotices = (ctx: ExtensionContext, notices: string[]) => {
+		switchNotices = notices;
+		ctx.ui.setWidget("secretsd-switch", notices.length > 0 ? notices : undefined);
+	};
+	const switchNotice = (ctx: ExtensionContext, message: string) => {
+		if (ctx.hasUI) showSwitchNotices(ctx, [...switchNotices, message]);
+		else process.stderr.write(`${message}\n`);
+	};
+	pi.on("input", async (event, ctx) => {
+		// Not input an extension sends, such as an Envoy delivery.
+		if (switchNotices.length > 0 && event.source !== "extension") showSwitchNotices(ctx, []);
+	});
+
 	/// Re-key the tree when the owner's session id changes. Registered below
 	/// under every name a host may emit for that, because the hosts disagree.
 	const reKeyOnSessionIdChange = async (_event: unknown, ctx: ExtensionContext) => {
@@ -1574,6 +1591,7 @@ export default function secretsdOmpExtension(pi: ExtensionAPI) {
 			return; // Could not mint a fresh token; keep the retiring anchor intact.
 		}
 		setAnchor(next);
+		if (ctx.hasUI) showSwitchNotices(ctx, []);
 		// Fence BEFORE unregistering/removing the token file: any
 		// `secrets_request` still in flight against `previous` must fail loudly
 		// rather than resurrect it via `reregister`.
@@ -1609,31 +1627,28 @@ export default function secretsdOmpExtension(pi: ExtensionAPI) {
 		try {
 			stop = await Promise.race([stopping, late.promise]);
 		} catch (error) {
-			ctx.ui?.notify(
+			switchNotice(
+				ctx,
 				`secretsd: could not look for processes that still hold keys the previous session's grants released (${String(error)}); an MCP server that session started may still answer from them`,
-				"warning",
 			);
 			return;
 		} finally {
 			clearTimeout(limit);
 		}
 		if (stop === "late") {
-			ctx.ui?.notify(
+			switchNotice(
+				ctx,
 				`secretsd: the stop of processes that may hold the previous session's keys did not end within ${holderTimeouts.handlerMs / 1000} s; it goes on after this switch`,
-				"warning",
 			);
 			return;
 		}
 		if (stop.fallback) {
-			ctx.ui?.notify(
+			switchNotice(
+				ctx,
 				`secretsd: no \`secrets list\` named a human-tier key and a list failed (${stop.unlisted}), so the stop treated each process this omp started under a retired identity as a holder`,
-				"warning",
 			);
 		} else if (stop.unlisted !== undefined) {
-			ctx.ui?.notify(
-				`secretsd: \`secrets list\` failed (${stop.unlisted}); the stop used the human-tier names an earlier list in this process gave`,
-				"warning",
-			);
+			switchNotice(ctx, `secretsd: \`secrets list\` failed (${stop.unlisted}); the stop used the human-tier names an earlier list in this process gave`);
 		}
 		const signalled = stop.processes.map((pid) => `pid ${pid}`);
 		if (signalled.length === 0 && stop.survivors.length === 0 && stop.unresolved.length === 0 && stop.hidden.length === 0) return;
@@ -1658,9 +1673,9 @@ export default function secretsdOmpExtension(pi: ExtensionAPI) {
 				`pid ${stop.hidden.join(", ")}, which omp started, hides its environment, so the stop could not tell whether it holds ${keys}, and did not signal it`,
 			);
 		}
-		ctx.ui?.notify(
+		switchNotice(
+			ctx,
 			`secretsd: ${clauses.join("; ")}. An MCP server that omp starts again under this session needs this session's own grant for each such key.`,
-			stop.survivors.length > 0 || stop.unresolved.length > 0 || stop.hidden.length > 0 ? "warning" : "info",
 		);
 	};
 
